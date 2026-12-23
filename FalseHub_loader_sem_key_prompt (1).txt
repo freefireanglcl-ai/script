@@ -1,0 +1,2158 @@
+--!nocheck
+-- FalseHub loader. One file: key panel, device-bound session, verified payload delivery.
+-- Backend contract: docs/loader-api.md on backend branch security/remediation (renewal rules C3).
+-- The runtime receives a handle without the session token, delivery URL or any source path.
+--   loadstring(game:HttpGet("<WEB_ORIGIN>/loader.lua"))()     or     loadstring(readfile("falsehub.lua"))()
+
+-- GET /loader.lua rewrites this exact line to the serving Worker's WEB_ORIGIN and HOSTED = true (D5).
+local ORIGIN, HOSTED = "https://falsehub-backend.falses6int.workers.dev", true
+
+local CONFIG = {
+	API = ORIGIN,
+	SITE = ORIGIN, -- WEB_ORIGIN: Discord login + keys (same hostname as the API)
+	VERSION = "0.1.0",
+	LOADER_URL = HOSTED and ORIGIN .. "/loader.lua" or nil, -- runtime autoexec queues this; a local file copy has none
+	DISCORD_INVITE = "https://discord.gg/BTDSYTeHC8",
+	DEV_NAME = "falses6int",
+	AVATAR_USER_ID = nil, -- D7: Roblox user id for the developer's headshot; nil shows the letter F
+}
+
+local DIR = "FalseHubLoader" -- not "FalseHub": keep the session file out of the runtime's folder
+local SESSION_FILE = DIR .. "/session.json"
+local LIFETIME = 600 -- server session lifetime (seconds)
+local RENEW_AT = 120 -- renew when this many seconds remain
+local FRESH_FOR_DELIVERY = 150 -- a delivery token never outlives its session
+local REQUEST_TIMEOUT = 15
+local MARKER_WAIT = 15 -- another VM's renewal may still be in flight this long
+local BEAT_EVERY, BEAT_STALE = 20, 60
+local MAX_PAYLOAD = 16 * 1024 * 1024
+
+local M = {}
+
+---------------------------------------------------------------------------
+-- small helpers
+---------------------------------------------------------------------------
+local function isToken(t)
+	return type(t) == "string" and #t == 64 and t:match("^%x+$") ~= nil
+end
+
+-- Single instance, read from the runtime's own globals (runtime main.lua: FALSEHUB_SESSION.booted /
+-- .unloaded and the boot lock FALSEHUB_BOOTING, refreshed at every boot stage, stale after 90 s).
+-- "healthy" | "booting" | "stale" (a boot that died) | "none"
+function M.runtimeState(G, now)
+	local s = G.FALSEHUB_SESSION
+	if type(s) == "table" and s.booted and not s.unloaded then return "healthy" end
+	local lock = G.FALSEHUB_BOOTING
+	if type(lock) == "number" and now - lock < 90 then return "booting" end
+	if type(s) == "table" and not s.unloaded then return "stale" end
+	return "none"
+end
+
+local function semver(v)
+	local a, b, c = tostring(v or ""):match("^(%d+)%.(%d+)%.(%d+)$")
+	if not a then return nil end
+	return { tonumber(a), tonumber(b), tonumber(c) }
+end
+
+function M.olderThan(v, min) -- true when version v < min; unknown policy never blocks
+	local x, y = semver(v), semver(min)
+	if not (x and y) then return false end
+	for i = 1, 3 do
+		if x[i] ~= y[i] then return x[i] < y[i] end
+	end
+	return false
+end
+
+-- Same rules as the backend's normalizeGameCode: any case, hyphens or spaces, O for 0, I/L for 1.
+function M.normalize(input)
+	local code = tostring(input or ""):upper():gsub("[%s%-]", ""):gsub("O", "0"):gsub("[IL]", "1")
+	if #code == 12 and code:match("^[0-9A-HJKMNP-TV-Z]+$") then return code end
+	return nil
+end
+
+-- Display-only device info for the staff panel. Same rules as the Worker's parseClientInfo, which drops the
+-- whole report if any field fails, so clean each field here: allowed characters only, starts alphanumeric, capped.
+local CLIENT_CAPS = { executor = 32, executor_version = 24, os = 16 }
+local DEVICE_TYPES = { desktop = true, mobile = true, console = true }
+function M.clientInfo(raw)
+	local out, any = {}, false
+	for key, cap in pairs(CLIENT_CAPS) do
+		local v = raw[key]
+		if type(v) == "string" or type(v) == "number" then
+			v = tostring(v):gsub("[^%w %._%(%)%+%-]", ""):gsub("^[^%w]+", ""):sub(1, cap)
+			if v ~= "" then out[key], any = v, true end
+		end
+	end
+	if DEVICE_TYPES[raw.device_type] then out.device_type, any = raw.device_type, true end
+	return any and out or nil
+end
+
+---------------------------------------------------------------------------
+-- SHA-256 (pure Luau, byte exact; fallback when the executor has no working crypt.hash)
+---------------------------------------------------------------------------
+local K = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+function M.sha256(msg, yield)
+	local band, bxor, bnot, ror, rsh = bit32.band, bit32.bxor, bit32.bnot, bit32.rrotate, bit32.rshift
+	local len = #msg
+	msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64) .. string.pack(">I8", len * 8)
+	local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+	local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+	local w = table.create(64, 0)
+	for pos = 1, #msg, 64 do
+		for i = 1, 16 do
+			w[i] = string.unpack(">I4", msg, pos + (i - 1) * 4)
+		end
+		for i = 17, 64 do
+			local a, b = w[i - 15], w[i - 2]
+			local s0 = bxor(ror(a, 7), ror(a, 18), rsh(a, 3))
+			local s1 = bxor(ror(b, 17), ror(b, 19), rsh(b, 10))
+			w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 4294967296
+		end
+		local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+		for i = 1, 64 do
+			local S1 = bxor(ror(e, 6), ror(e, 11), ror(e, 25))
+			local ch = bxor(band(e, f), band(bnot(e), g))
+			local t1 = (h + S1 + ch + K[i] + w[i]) % 4294967296
+			local S0 = bxor(ror(a, 2), ror(a, 13), ror(a, 22))
+			local maj = bxor(band(a, b), band(a, c), band(b, c))
+			h, g, f, e = g, f, e, (d + t1) % 4294967296
+			d, c, b, a = c, b, a, (t1 + S0 + maj) % 4294967296
+		end
+		h0, h1, h2, h3 = (h0 + a) % 4294967296, (h1 + b) % 4294967296, (h2 + c) % 4294967296, (h3 + d) % 4294967296
+		h4, h5, h6, h7 = (h4 + e) % 4294967296, (h5 + f) % 4294967296, (h6 + g) % 4294967296, (h7 + h) % 4294967296
+		if yield and pos % 16384 == 1 then yield() end -- keep the client responsive on big payloads
+	end
+	return string.format("%08x%08x%08x%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4, h5, h6, h7)
+end
+
+local ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+-- Executor hash only if it gives the right lowercase hex for a known vector; otherwise pure Luau.
+function M.pickHash(candidate, yield)
+	if type(candidate) == "function" then
+		local ok, out = pcall(candidate, "abc")
+		if ok and type(out) == "string" and out:lower() == ABC then
+			return function(s)
+				return candidate(s):lower()
+			end, "crypt.hash"
+		end
+	end
+	assert(M.sha256("abc") == ABC, "sha256 self-test failed")
+	return function(s)
+		return M.sha256(s, yield)
+	end, "built-in"
+end
+
+---------------------------------------------------------------------------
+-- session file at rest: encrypted + authenticated with a key derived from the device id.
+-- Stops a shared/screenshotted workspace from leaking a usable credential. It cannot stop code running
+-- on the same machine with the same executor (it can derive the same key); device binding covers that.
+---------------------------------------------------------------------------
+local function fromHex(h) return (h:gsub("%x%x", function(x) return string.char(tonumber(x, 16)) end)) end
+local function toHex(s) return (s:gsub(".", function(c) return string.format("%02x", string.byte(c)) end)) end
+local function xorBytes(a, b)
+	local out = table.create(#a)
+	for i = 1, #a do out[i] = string.char(bit32.bxor(string.byte(a, i), string.byte(b, i))) end
+	return table.concat(out)
+end
+
+function M.hmac(key, msg) -- HMAC-SHA256, hex
+	if #key > 64 then key = fromHex(M.sha256(key)) end
+	key = key .. string.rep("\0", 64 - #key)
+	local ipad = xorBytes(key, string.rep("\54", 64))
+	local opad = xorBytes(key, string.rep("\92", 64))
+	return M.sha256(opad .. fromHex(M.sha256(ipad .. msg)))
+end
+
+local function storeKey(deviceId) return fromHex(M.sha256("falsehub-store-v1|" .. tostring(deviceId))) end
+
+function M.seal(deviceId, json, rec, nonce)
+	local key, pt = storeKey(deviceId), json.encode(rec)
+	local ks, i = {}, 0
+	while #ks * 32 < #pt do
+		i = i + 1
+		ks[i] = fromHex(M.hmac(key, nonce .. "|" .. i))
+	end
+	local ct = xorBytes(pt, table.concat(ks))
+	return json.encode({ v = 1, n = nonce, c = toHex(ct), m = M.hmac(key, nonce .. ct) })
+end
+
+function M.open(deviceId, json, text) -- table, or nil when missing, tampered or sealed for another device
+	local ok, box = pcall(json.decode, text)
+	if not (ok and type(box) == "table" and box.v == 1 and type(box.n) == "string" and type(box.c) == "string") then return nil end
+	local key, ct = storeKey(deviceId), fromHex(box.c)
+	if M.hmac(key, box.n .. ct) ~= box.m then return nil end
+	local ks, i = {}, 0
+	while #ks * 32 < #ct do
+		i = i + 1
+		ks[i] = fromHex(M.hmac(key, box.n .. "|" .. i))
+	end
+	local okRec, rec = pcall(json.decode, xorBytes(ct, table.concat(ks)))
+	return okRec and type(rec) == "table" and rec or nil
+end
+
+local function spawnSafe(env, fn, ...)
+	local args = table.pack(...)
+	env.spawn(function()
+		pcall(fn, table.unpack(args, 1, args.n))
+	end)
+end
+
+---------------------------------------------------------------------------
+-- loader core: HTTP, store, session, delivery. `env` is injected (executor or tests).
+---------------------------------------------------------------------------
+-- env: request, json{encode,decode}, now, clock, wait, spawn, fs{read,write}|nil, deviceId, owner,
+--      sha256, compile, log
+function M.create(env)
+	local L = {
+		S = nil, -- {token, expires_at, skew, tier, channel}
+		memoryOnly = env.fs == nil,
+		alive = false,
+		renewing = false,
+		listeners = {},
+	}
+
+	-------------------------------------------------------------------------
+	-- HTTP with a timeout. onLate(rawResponse) runs if the answer arrives after the timeout.
+	-------------------------------------------------------------------------
+	local function parse(r)
+		if type(r) ~= "table" then return { kind = "network" } end
+		local status = tonumber(r.StatusCode) or 0
+		local ok, data = pcall(env.json.decode, tostring(r.Body or ""))
+		if not ok or type(data) ~= "table" then return { kind = "network", status = status } end
+		if data.success == true then return { kind = "ok", status = status, data = data } end
+		return { kind = "error", status = status, code = tostring(data.error or "UNKNOWN") }
+	end
+	L.parse = parse
+
+	function L.send(method, path, body, token, onLate)
+		local headers = {}
+		if body ~= nil then headers["Content-Type"] = "application/json" end
+		if token then headers.Authorization = "Bearer " .. token end
+		local done, timedOut, result = false, false, nil
+		env.spawn(function()
+			local ok, r = pcall(env.request, {
+				Url = CONFIG.API .. path,
+				Method = method,
+				Headers = headers,
+				Body = body ~= nil and env.json.encode(body) or nil,
+			})
+			result = ok and r or nil
+			done = true
+			if timedOut and onLate then onLate(result) end
+		end)
+		local deadline = env.clock() + REQUEST_TIMEOUT
+		while not done and env.clock() < deadline do
+			env.wait(0.1)
+		end
+		if not done then
+			timedOut = true
+			return nil, "timeout"
+		end
+		return result
+	end
+
+	function L.call(method, path, body, token, onLate)
+		local raw, err = L.send(method, path, body, token, onLate and function(r) onLate(parse(r)) end)
+		if err then return { kind = err } end
+		return parse(raw)
+	end
+
+	-------------------------------------------------------------------------
+	-- persisted session: {token, expires_at, skew, owner, beat, renewing_at}
+	-------------------------------------------------------------------------
+	function L.readStore()
+		if L.memoryOnly then return nil end
+		local ok, rec = pcall(function() return M.open(env.deviceId, env.json, env.fs.read(SESSION_FILE)) end)
+		return ok and rec or nil
+	end
+
+	function L.persist(extra)
+		if L.memoryOnly or L.retired then return end
+		local S = L.S
+		local rec = { owner = env.owner, beat = env.now() }
+		if S and isToken(S.token) then
+			rec.token, rec.expires_at, rec.skew = S.token, S.expires_at, S.skew
+		end
+		if isToken(L.credential) then rec.credential = L.credential end -- D10: the device stays linked
+		for k, v in pairs(extra or {}) do rec[k] = v end
+		local nonce = (env.nonce and env.nonce()) or (tostring(env.clock()) .. tostring(math.random()))
+		pcall(function() env.fs.write(SESSION_FILE, M.seal(env.deviceId, env.json, rec, nonce)) end)
+	end
+
+	function L.serverNow()
+		return env.now() + ((L.S and L.S.skew) or 0)
+	end
+
+	local function emit(kind, detail)
+		for _, fn in ipairs(L.listeners) do
+			spawnSafe(env, fn, kind, detail)
+		end
+	end
+
+	-- Commit a session that carries a new token. The skew estimate uses the known lifetime.
+	local function commit(sess)
+		if type(sess) ~= "table" or not isToken(sess.token) or type(sess.expires_at) ~= "number" then return false end
+		L.S = {
+			token = sess.token,
+			expires_at = sess.expires_at,
+			skew = sess.expires_at - LIFETIME - env.now(),
+			tier = sess.tier,
+			channel = sess.release_channel,
+		}
+		L.persist()
+		return true
+	end
+
+	-------------------------------------------------------------------------
+	-- link: one-time game code -> session
+	-------------------------------------------------------------------------
+	function L.link(code)
+		local r = L.call("POST", "/api/game/link", { code = code, device_id = env.deviceId, client = env.client })
+		if r.kind == "ok" then
+			if isToken(r.data.device_credential) then L.credential = r.data.device_credential end
+			if commit(r.data.session) then return true end
+			return false, "NETWORK"
+		end
+		if r.kind == "error" then return false, r.code end
+		return false, r.kind == "timeout" and "TIMEOUT" or "NETWORK"
+	end
+
+	-------------------------------------------------------------------------
+	-- D10 remembered device: the credential from the first link opens a new session (new family).
+	-- Safe to repeat and to run from two windows: the credential never rotates.
+	-- returns "ok" | "none" (no credential) | "forgotten" (credential dead) | "unreachable" | error code
+	-------------------------------------------------------------------------
+	function L.restore()
+		if not isToken(L.credential) then return "none" end
+		for attempt = 1, 3 do
+			local r = L.call("POST", "/api/session/restore", { device_id = env.deviceId, credential = L.credential, client = env.client })
+			if r.kind == "ok" and commit(r.data.session) then return "ok" end
+			if r.kind == "error" then
+				if r.code == "SESSION_INVALID" or r.code == "BAD_REQUEST" then
+					L.credential = nil
+					L.persist()
+					return "forgotten"
+				end
+				-- NO_ENTITLEMENT / DEVICE_LIMIT_REACHED: keep the credential, a new license needs no code
+				if r.code ~= "RENEWAL_FAILED" and r.code ~= "RATE_LIMITED" and r.code ~= "SERVICE_UNAVAILABLE" then return r.code end
+			end
+			env.wait(attempt * 5)
+		end
+		return "unreachable"
+	end
+
+	-- Keyless beta: only when the server's /api/version says it runs. The server decides; nothing is stored.
+	function L.betaLink()
+		local r = L.call("POST", "/api/beta/link", { device_id = env.deviceId, client = env.client })
+		if r.kind == "ok" and commit(r.data.session) then return "ok" end
+		return r.kind == "error" and r.code or "unreachable"
+	end
+
+	-------------------------------------------------------------------------
+	-- renewal (C3): single-flight, commit first, never resend the old token after an unknown
+	-- outcome until /validate proved it is still current.
+	-------------------------------------------------------------------------
+	local RETRY_LATER = { RATE_LIMITED = true, SERVICE_UNAVAILABLE = true } -- returned before any rotation
+	local DEAD = { SESSION_INVALID = true, NO_ENTITLEMENT = true, BAD_REQUEST = true, UNAUTHORIZED = true,
+		DEVICE_LIMIT_REACHED = true }
+
+	local function probe(old) -- "current" | "rotated" | dead code
+		local backoff = { 5, 15, 30 }
+		local n = 0
+		while true do
+			if L.S.token ~= old then return "rotated_committed" end -- the late answer arrived meanwhile
+			local p = L.call("POST", "/api/session/validate", { device_id = env.deviceId }, old)
+			if L.S.token ~= old then return "rotated_committed" end
+			if p.kind == "ok" or (p.kind == "error" and p.code == "RENEWAL_REQUIRED") then return "current" end
+			if p.kind == "error" and DEAD[p.code] then return p.code end
+			n = n + 1
+			if L.serverNow() > L.S.expires_at + 30 then return "SESSION_INVALID" end
+			env.wait(backoff[math.min(n, #backoff)])
+		end
+	end
+
+	local function renewOnce()
+		local old = L.S.token
+		local sends = 0
+		L.persist({ renewing_at = env.now() })
+		while sends < 6 do
+			if L.serverNow() >= L.S.expires_at then return "SESSION_INVALID" end
+			sends = sends + 1
+			local r = L.call("POST", "/api/session/renew", { device_id = env.deviceId }, old, function(late)
+				-- The renewal finished after we stopped waiting: keep its token if nothing replaced ours.
+				if late.kind == "ok" and L.S.token == old then commit(late.data.session) end
+			end)
+			if r.kind == "ok" and commit(r.data.session) then return "ok" end
+			if r.kind == "error" and RETRY_LATER[r.code] then
+				env.wait(30)
+			elseif r.kind == "error" and DEAD[r.code] then
+				return r.code
+			else
+				-- unknown outcome (timeout, network, 5xx, RENEWAL_FAILED, malformed): probe, never resend blindly
+				env.wait(5)
+				local state = probe(old)
+				if state == "rotated_committed" then return "ok" end
+				if state ~= "current" then return state end
+			end
+		end
+		return "SESSION_INVALID"
+	end
+
+	function L.renew()
+		if L.renewing then
+			while L.renewing do env.wait(0.1) end
+			return L.lastRenew
+		end
+		L.renewing = true
+		local ok, res = pcall(renewOnce)
+		L.lastRenew = ok and res or "SESSION_INVALID"
+		L.renewing = false
+		if L.lastRenew ~= "ok" then L.drop() end
+		return L.lastRenew
+	end
+
+	function L.drop() -- session is gone: forget it here and on disk
+		L.S = nil
+		L.persist()
+	end
+
+	-------------------------------------------------------------------------
+	-- startup: reuse a saved session (validate, never renew first)
+	-------------------------------------------------------------------------
+	-- returns "ok" | "none" | "ended" | "unreachable" | dead code
+	function L.resume(prev)
+		local rec = prev
+		if not rec then
+			rec = L.readStore()
+			if rec and isToken(rec.credential) then L.credential = rec.credential end
+			if rec and rec.owner ~= env.owner and type(rec.beat) == "number" and env.now() - rec.beat < BEAT_STALE then
+				-- another Roblox window (another account) owns the file: never touch its token. The device
+				-- credential is shared (it never rotates), so this window may still restore, in memory only.
+				L.memoryOnly = true
+				return "none"
+			end
+			if rec and type(rec.renewing_at) == "number" and env.now() - rec.renewing_at < MARKER_WAIT then
+				env.wait(MARKER_WAIT - (env.now() - rec.renewing_at))
+				rec = L.readStore()
+				if rec and isToken(rec.credential) then L.credential = rec.credential end
+			end
+		end
+		if not (rec and isToken(rec.token) and type(rec.expires_at) == "number") then return "none" end
+
+		L.S = { token = rec.token, expires_at = rec.expires_at, skew = tonumber(rec.skew) or 0 }
+		for attempt = 1, 3 do
+			local p = L.call("POST", "/api/session/validate", { device_id = env.deviceId }, rec.token)
+			if p.kind == "ok" then
+				local s = p.data.session or {}
+				L.S.expires_at = tonumber(s.expires_at) or L.S.expires_at
+				L.S.tier, L.S.channel = s.tier, s.release_channel
+				L.persist()
+				return "ok"
+			end
+			if p.kind == "error" and p.code == "RENEWAL_REQUIRED" then
+				local r = L.renew()
+				return r == "ok" and "ok" or r
+			end
+			if p.kind == "error" and DEAD[p.code] then
+				L.drop()
+				return p.code == "SESSION_INVALID" and "ended" or p.code
+			end
+			env.wait(attempt * 5)
+		end
+		L.S = nil -- keep the file: the token may still be good next time
+		return "unreachable"
+	end
+
+	-------------------------------------------------------------------------
+	-- delivery: delivery token -> payload -> size + SHA-256 + compile
+	-------------------------------------------------------------------------
+	local function validDelivery(d)
+		return type(d) == "table"
+			and type(d.url) == "string" and d.url:match("^/api/script/payload%?t=%x+$") ~= nil and #d.url == 86 -- path + 64 hex
+			and type(d.sha256) == "string" and #d.sha256 == 64 and d.sha256:match("^%x+$") ~= nil
+			and type(d.size) == "number" and d.size > 0 and d.size <= MAX_PAYLOAD and d.size % 1 == 0
+			and type(d.version) == "string"
+	end
+
+	-- returns chunk, version | nil, error code
+	-- onStep (optional, UI only): called with "build", then "download" (version, size), then "verify".
+	-- It reports real stages and never changes what deliver does.
+	function L.deliver(onStep)
+		local function step(...)
+			if onStep then pcall(onStep, ...) end
+		end
+		local lastErr = "NETWORK"
+		for _ = 1, 3 do
+			if not L.S then return nil, "SESSION_INVALID" end
+			if L.serverNow() > L.S.expires_at - FRESH_FOR_DELIVERY then
+				local r = L.renew()
+				if r ~= "ok" then return nil, r end
+			end
+			step("build")
+			local r = L.call("POST", "/api/script/delivery", { device_id = env.deviceId }, L.S.token)
+			if r.kind == "ok" and validDelivery(r.data.delivery) then
+				local d = r.data.delivery
+				step("download", d.version, d.size)
+				-- immediately: a renewal in between would kill this single-use token
+				local raw, err = L.send("GET", d.url, nil, nil)
+				local status = type(raw) == "table" and tonumber(raw.StatusCode) or 0
+				if not err and status == 200 and type(raw.Body) == "string" then
+					local body = raw.Body
+					step("verify")
+					if #body ~= d.size then
+						lastErr = "INTEGRITY"
+					elseif env.sha256(body) ~= d.sha256:lower() then
+						lastErr = "INTEGRITY"
+					else
+						local chunk = env.compile(body, "=FalseHub")
+						if type(chunk) == "function" then return chunk, d.version end
+						lastErr = "COMPILE"
+					end
+				else
+					local p = err and { kind = err } or parse(raw)
+					lastErr = p.code or "NETWORK"
+					if p.code == "RELEASE_UNAVAILABLE" or p.code == "RATE_LIMITED" then env.wait(30) end
+				end
+			elseif r.kind == "ok" then
+				lastErr = "NETWORK"
+			elseif r.kind == "error" then
+				lastErr = r.code
+				if r.code == "RENEWAL_REQUIRED" then
+					local rr = L.renew()
+					if rr ~= "ok" then return nil, rr end
+				elseif DEAD[r.code] then
+					if r.code == "SESSION_INVALID" then L.drop() end
+					return nil, r.code
+				elseif r.code == "RELEASE_UNAVAILABLE" or r.code == "RATE_LIMITED" then
+					env.wait(30)
+				end
+			else
+				lastErr = r.kind == "timeout" and "TIMEOUT" or "NETWORK"
+				env.wait(5)
+			end
+		end
+		return nil, lastErr
+	end
+
+	-------------------------------------------------------------------------
+	-- keeper: renew before expiry, heartbeat the store, tell the runtime about changes
+	-------------------------------------------------------------------------
+	function L.startKeeper()
+		L.alive = true
+		env.spawn(function()
+			local lastBeat = env.now()
+			while L.alive do
+				env.wait(5)
+				if not L.alive or not L.S then break end
+				if L.serverNow() >= L.S.expires_at - RENEW_AT then
+					local channel = L.S.channel
+					local r = L.renew()
+					if r ~= "ok" then
+						L.alive = false
+						emit("session_lost", r)
+						break
+					end
+					if L.S.channel ~= channel then emit("channel_changed", L.S.channel) end
+					lastBeat = env.now()
+				elseif env.now() - lastBeat >= BEAT_EVERY then
+					L.persist()
+					lastBeat = env.now()
+				end
+			end
+		end)
+	end
+
+	-- Same-VM re-execute: stop this keeper after any in-flight renewal and flush the session to the
+	-- store, where the new run picks it up. Returns nothing: getgenv is shared with the runtime.
+	function L.handover()
+		L.alive = false
+		while L.renewing do env.wait(0.1) end
+		if L.S then L.persist() end
+		L.S = nil
+		L.retired = true -- a late answer of this run can never overwrite the newer run's store
+	end
+
+	-- This run was replaced by a newer one: stop renewing and never write the store again.
+	function L.retire()
+		L.alive = false
+		L.retired = true
+	end
+
+	-- What the runtime gets: no delivery URL, no file paths. session() hands the runtime the CURRENT token
+	-- (it rotates at renewal) so the runtime can confirm the session with the server itself; nil once lost.
+	function L.handle(version)
+		local listeners = L.listeners
+		return {
+			loader_version = CONFIG.VERSION,
+			version = version,
+			on = function(fn)
+				if type(fn) == "function" then table.insert(listeners, fn) end
+			end,
+			status = function()
+				local S = L.S
+				return { alive = L.alive and S ~= nil, tier = S and S.tier, channel = S and S.channel }
+			end,
+			session = function()
+				local S = L.S
+				if not (L.alive and S and isToken(S.token)) then return nil end
+				return { api = CONFIG.API, token = S.token, device_id = env.deviceId }
+			end,
+		}
+	end
+
+	return L
+end
+
+---------------------------------------------------------------------------
+-- panel: one glass panel for the game code, the loading screen and errors, with a showcase of the
+-- plans and the developer beside it. Spec: docs/loader-ui-design.md (website look translated to Roblox).
+-- ui.destroy() removes every instance the panel made, including both Lighting effects; it is idempotent
+-- and also runs on teleport, so nothing is left behind however the loader ends.
+---------------------------------------------------------------------------
+-- [code] = { message (website wording), how it clears or nil, action }
+-- action: "retry" | "wait" | "dashboard" | "website" | "discord" | nil (Close only)
+local COPY = {
+	INVALID_CODE = { "The code is invalid or has expired.", "Generate a new one on your dashboard.", "dashboard" },
+	DEVICE_LIMIT_REACHED = { "This license has reached its device limit.", "Reset your devices on the website, then generate a new code.", "dashboard" },
+	LINK_FAILED = { "Linking could not be completed. Please request a new code.", nil, "dashboard" },
+	NO_ENTITLEMENT = { "You need an active license first.", "Get a free key or a plan on the website.", "website" },
+	ACCOUNT_RESTRICTED = { "Your account is restricted. Contact the developer on Discord.", nil, "discord" },
+	RATE_LIMITED = { "Too many attempts. Wait a minute, then try again.", nil, "wait" },
+	SESSION_INVALID = { "Your last session ended.", "Paste a new code from your dashboard.", "dashboard" },
+	RENEWAL_FAILED = { "The session could not be renewed.", "Paste a new code from your dashboard.", "dashboard" },
+	RELEASE_UNAVAILABLE = { "No script release is available right now. Please try again later.", "This clears by itself when the next release is live, usually within minutes. You don't need a new code.", "retry" },
+	DELIVERY_ISSUE_FAILED = { "The download could not be prepared. Please try again.", "You don't need a new code.", "retry" },
+	DELIVERY_INVALID = { "The download could not be prepared. Please try again.", "You don't need a new code.", "retry" },
+	INTEGRITY = { "The download didn't pass its check, so nothing was run.", "Try again; you don't need a new code.", "retry" },
+	COMPILE = { "The download didn't pass its check, so nothing was run.", "Try again; you don't need a new code.", "retry" },
+	SERVICE_UNAVAILABLE = { "The service is temporarily unavailable.", "Try again in a few minutes.", "retry" },
+	NETWORK = { "Couldn't reach FalseHub. Check your connection and try again.", nil, "retry" },
+	TIMEOUT = { "Couldn't reach FalseHub. Check your connection and try again.", nil, "retry" },
+	OUTDATED = { "This loader is out of date.", "Get the new loader from the FalseHub website. Your license and devices stay as they are.", "website" },
+	NO_HTTP = { "Your executor can't make web requests, so FalseHub can't start.", "Use an executor that supports request().", nil },
+	NO_DEVICE = { "Your executor can't identify this device, so FalseHub can't start.", "Use an executor that supports gethwid.", nil },
+	UNKNOWN = { "Something went wrong. Try again.", nil, "retry" },
+	FAILED = { "FalseHub failed to start.", "Run the loader again. If it keeps happening, tell the developer on Discord.", "discord" },
+}
+M.COPY = COPY
+
+function M.copyFor(code)
+	return COPY[code] or COPY.UNKNOWN
+end
+
+function M.sizeLabel(bytes)
+	if bytes >= 1024 * 1024 then return string.format("%.1f MB", bytes / (1024 * 1024)) end
+	return string.format("%d KB", math.max(1, math.ceil(bytes / 1024)))
+end
+
+-- Streamer Mode (the runtime's core/streamer.lua): getgenv().FALSEHUB_STREAMER (boolean) wins, else the saved
+-- FalseHub/streamer.txt ("on|cue" / "true") says it. `raw` is that file's text or nil.
+function M.streamerOn(genv, raw)
+	if type(genv) == "table" and type(genv.FALSEHUB_STREAMER) == "boolean" then return genv.FALSEHUB_STREAMER end
+	local head = type(raw) == "string" and raw:match("^%s*(%a+)") or nil
+	head = head and head:lower()
+	return head == "on" or head == "true"
+end
+
+-- The panel for Streamer Mode: nothing is built (no splash, no Lighting blur) until the player has to act
+-- (key entry, an outdated loader, a blocking error); from then on it is the normal panel. make() builds it.
+function M.lazyPanel(make)
+	local real
+	local function need()
+		if not real then real = make() end
+		return real
+	end
+	local ui = {}
+	function ui.checking() end
+	function ui.loading(...) if real then return real.loading(...) end end
+	function ui.progress(...) if real then return real.progress(...) end end
+	function ui.finish() if real then return real.finish() end end
+	function ui.askCode(opts) return need().askCode(opts) end
+	function ui.blocked(code) return need().blocked(code) end
+	function ui.dead() return real ~= nil and real.dead() end
+	function ui.closeRequested() return real ~= nil and real.closeRequested() end
+	function ui.destroy() if real then real.destroy() end end
+	return ui
+end
+
+-- What the code well shows for typed text: the backend's normalisation, live. Returns code, sawU.
+function M.typed(text)
+	local up = tostring(text or ""):upper():gsub("[%s%-]", ""):gsub("O", "0"):gsub("[IL]", "1")
+	return (up:gsub("[^0-9A-HJKMNP-TV-Z]", ""):sub(1, 12)), up:find("U", 1, true) ~= nil
+end
+
+-- Plans as finalised by the owner (2026-11-15). Prices in USD; Robux is the same everywhere.
+local PLANS = {
+	{ name = "Free", price = "6 Hours", note = "One key grants 6 hours of access.", chip = "Free access", tone = "ok" },
+	{ name = "7-Day Access", usd = 3.99, robux = 450 },
+	{ name = "30-Day Access", usd = 7.99, robux = 900, chip = "Best value", tone = "accent", featured = true },
+	{ name = "Lifetime Access", usd = 15.00, robux = 2000, chip = "Permanent", tone = "ok", note = "One-time purchase. No expiration." },
+}
+M.PLANS = PLANS
+
+-- Approximate local prices. USD rates baked at release from open.er-api.com.
+-- shortcut: rates go stale between loader releases; refresh RATES (and RATES_DATE) when publishing a new loader.
+local RATES_DATE = "15 Nov 2026"
+local RATES = {
+	PHP = 63.84, IDR = 18229.36, BRL = 5.648, MXN = 18.55, GBP = 0.7564, EUR = 0.906, CAD = 1.426, AUD = 1.475,
+	INR = 94.26, MYR = 4.086, THB = 33.88, VND = 25729.33, SGD = 1.2875, JPY = 159.78, KRW = 1336.06, TRY = 50.38,
+	RUB = 82.43, PLN = 3.992, ARS = 1547.03, CLP = 992.2, COP = 3285.26, PEN = 3.406, SAR = 3.75, AED = 3.6725,
+	ZAR = 16.92, EGP = 53.44, NGN = 1352.07, PKR = 276.66, BDT = 124.6, NZD = 1.8086, CHF = 0.8384, SEK = 10.07,
+	NOK = 9.568, DKK = 6.767, CZK = 22.11, HUF = 330.77, RON = 4.836, UAH = 45.44, ILS = 3.209, HKD = 7.846,
+	TWD = 32.92, CNY = 6.69,
+}
+local CURRENCY = {
+	PH = "PHP", ID = "IDR", BR = "BRL", MX = "MXN", GB = "GBP", CA = "CAD", AU = "AUD", IN = "INR", MY = "MYR",
+	TH = "THB", VN = "VND", SG = "SGD", JP = "JPY", KR = "KRW", TR = "TRY", RU = "RUB", PL = "PLN", AR = "ARS",
+	CL = "CLP", CO = "COP", PE = "PEN", SA = "SAR", AE = "AED", ZA = "ZAR", EG = "EGP", NG = "NGN", PK = "PKR",
+	BD = "BDT", NZ = "NZD", CH = "CHF", SE = "SEK", NO = "NOK", DK = "DKK", CZ = "CZK", HU = "HUF", RO = "RON",
+	UA = "UAH", IL = "ILS", HK = "HKD", TW = "TWD", CN = "CNY",
+}
+for _, c in ipairs({ "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK" }) do
+	CURRENCY[c] = "EUR"
+end
+M.RATES_DATE = RATES_DATE
+
+local function thousands(s) -- "1234567.50" -> "1,234,567.50"
+	local int, frac = tostring(s):match("^(%d+)(.*)$")
+	if not int then return tostring(s) end
+	int = int:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return int .. frac
+end
+function M.usd(n) return "$" .. thousands(string.format("%.2f", n)) end
+function M.robux(n) return thousands(tostring(math.floor(n))) .. " R$" end
+-- "≈ PHP 95" for the player's country; nil for the US, unknown countries or missing rates.
+function M.localPrice(usd, country)
+	local code = CURRENCY[tostring(country or ""):upper()]
+	local rate = code and RATES[code]
+	if not rate then return nil end
+	local v = usd * rate
+	-- whole units where one unit is small (PHP, INR, IDR...), cents otherwise (EUR, GBP...)
+	local s = rate >= 10 and string.format("%d", math.floor(v + 0.5)) or string.format("%.2f", v)
+	return "≈ " .. code .. " " .. thousands(s)
+end
+function M.planLine(plan, country, short)
+	if not plan.usd then return plan.note end
+	local parts = { "or " .. M.robux(plan.robux) }
+	local loc = M.localPrice(plan.usd, country)
+	if loc then table.insert(parts, loc) end
+	if plan.note and not short then table.insert(parts, plan.note) end
+	return table.concat(parts, " · ")
+end
+
+function M.b64decode(s)
+	local map, A = {}, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	for i = 1, 64 do map[A:byte(i)] = i - 1 end
+	local out, bits, n = {}, 0, 0
+	for i = 1, #s do
+		local v = map[s:byte(i)]
+		if v then
+			bits, n = bits * 64 + v, n + 6
+			if n >= 8 then
+				n = n - 8
+				local p = 2 ^ n
+				table.insert(out, string.char(math.floor(bits / p) % 256))
+				bits = bits % p
+			end
+		end
+	end
+	return table.concat(out)
+end
+
+-- Images ship inside the loader (the loader has no host for files): written once to the loader folder,
+-- then shown with getcustomasset. Without file access or getcustomasset the panel draws text instead.
+local ASSETS = {
+	logo = { file = "logo.jpg", b64 = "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" },
+	avatar = { file = "avatar.jpg", b64 = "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" },
+	discord = { file = "discord.png", b64 = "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" }, -- white mark on transparent, tinted in the panel
+}
+
+local function Panel(rb, hooks)
+	hooks = hooks or {}
+	hooks.cancelled = hooks.cancelled or function() return false end
+	local S = rb.S
+	local TS = S.TweenService
+	local LP = S.Players.LocalPlayer
+	local rgb = Color3.fromRGB
+	local C = {
+		ground = rgb(14, 11, 11), ink = rgb(239, 232, 229), ink2 = rgb(185, 173, 170), ink3 = rgb(154, 142, 139),
+		petal = rgb(236, 200, 194), petalStrong = rgb(244, 217, 212), petalInk = rgb(43, 23, 22),
+		ok = rgb(168, 207, 178), clay = rgb(236, 157, 143), warm = rgb(255, 244, 240), edge = rgb(255, 240, 236),
+		hair = rgb(255, 238, 233), white = Color3.new(1, 1, 1), black = Color3.new(0, 0, 0),
+		discord = rgb(88, 101, 242),
+	}
+	local NS, NK = NumberSequence.new, NumberSequenceKeypoint.new
+	local QUINT, QUAD, SINE = Enum.EasingStyle.Quint, Enum.EasingStyle.Quad, Enum.EasingStyle.Sine
+	local OUT, IN, INOUT = Enum.EasingDirection.Out, Enum.EasingDirection.In, Enum.EasingDirection.InOut
+	local WIDE_W, COMPACT_W, LEFT_W, COL_GAP = 920, 780, 380, 32
+	local SHOW_H_WIDE, SHOW_H_COMPACT = 470, 240
+
+	local reduced = false
+	pcall(function() reduced = S.GuiService.ReducedMotionEnabled == true end)
+
+	local function face(family, weight, fallback)
+		local ok, f = pcall(Font.new, "rbxasset://fonts/families/" .. family .. ".json", weight)
+		if ok and f then return f end
+		return Font.fromEnum(fallback)
+	end
+	local FW = Enum.FontWeight
+	local F = {
+		display = face("Montserrat", FW.ExtraBold, Enum.Font.GothamBlack),
+		regular = face("Roboto", FW.Regular, Enum.Font.Gotham),
+		medium = face("Roboto", FW.Medium, Enum.Font.GothamMedium),
+		bold = face("Roboto", FW.Bold, Enum.Font.GothamBold),
+		mono = face("RobotoMono", FW.Medium, Enum.Font.Code),
+	}
+
+	local ui = {}
+	local dead = false
+	local gui, blur, cc, tpConn
+	local loops = {}
+	local closeRequested = false -- the X was pressed; each state reads and resets it
+
+	function ui.destroy()
+		if dead then return end
+		dead = true
+		for _, t in ipairs(loops) do pcall(function() t:Cancel() end) end
+		if tpConn then pcall(function() tpConn:Disconnect() end) end
+		for _, o in ipairs({ gui, blur, cc }) do
+			if o then pcall(function() o:Destroy() end) end
+		end
+	end
+	function ui.dead() return dead end
+	function ui.closeRequested() return closeRequested end
+
+	local function new(class, props, parent)
+		local o = Instance.new(class)
+		if o:IsA("GuiObject") then o.BorderSizePixel = 0 end
+		for k, v in pairs(props) do o[k] = v end
+		o.Parent = parent
+		return o
+	end
+	local function corner(o, r) return new("UICorner", { CornerRadius = r and UDim.new(0, r) or UDim.new(1, 0) }, o) end
+	local function stroke(o, color, t, thick)
+		return new("UIStroke", { Color = color or C.edge, Transparency = t or 0.87, Thickness = thick or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+	end
+	local function tween(o, t, props, style, dir, reps, rev)
+		if reduced and not reps then t = math.min(t, 0.15) end
+		local tw = TS:Create(o, TweenInfo.new(t, style or QUINT, dir or OUT, reps or 0, rev or false), props)
+		tw:Play()
+		if reps then table.insert(loops, tw) end
+		return tw
+	end
+	local function text(parent, str, size, color, f, props)
+		local t = new("TextLabel", { BackgroundTransparency = 1, Text = str, TextSize = size, TextColor3 = color,
+			FontFace = f or F.regular, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center }, parent)
+		for k, v in pairs(props or {}) do t[k] = v end
+		return t
+	end
+	local function list(parent, padding, horizontal)
+		return new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, padding or 0),
+			FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+			VerticalAlignment = horizontal and Enum.VerticalAlignment.Center or Enum.VerticalAlignment.Top }, parent)
+	end
+	local function padding(parent, t, r, b, l)
+		return new("UIPadding", { PaddingTop = UDim.new(0, t), PaddingRight = UDim.new(0, r or t), PaddingBottom = UDim.new(0, b or t), PaddingLeft = UDim.new(0, l or r or t) }, parent)
+	end
+
+	-- Fades: every visible part of `root` goes from transparent to its current look (in) or away (out).
+	local function fade(root, into, t)
+		local parts = { root }
+		for _, d in ipairs(root:GetDescendants()) do table.insert(parts, d) end
+		local style, dir = into and QUINT or QUAD, into and OUT or IN
+		for _, o in ipairs(parts) do
+			if o:GetAttribute("noFade") then continue end -- runs its own looping tween; a fade would cancel it
+			local props = {}
+			if o:IsA("GuiObject") and o.BackgroundTransparency < 1 then props.BackgroundTransparency = o.BackgroundTransparency end
+			if (o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox")) and o.TextTransparency < 1 then props.TextTransparency = o.TextTransparency end
+			if (o:IsA("ImageLabel") or o:IsA("ImageButton")) and o.ImageTransparency < 1 then props.ImageTransparency = o.ImageTransparency end
+			if o:IsA("UIStroke") and o.Transparency < 1 and o.Enabled then props.Transparency = o.Transparency end
+			if next(props) then
+				if into then
+					for k in pairs(props) do o[k] = 1 end
+				else
+					for k in pairs(props) do props[k] = 1 end
+				end
+				tween(o, t, props, style, dir)
+			end
+		end
+	end
+
+	-- images bundled in the loader
+	local getAsset = (type(getcustomasset) == "function" and getcustomasset) or (type(getsynasset) == "function" and getsynasset) or nil
+	local assetIds = {}
+	local function asset(name)
+		if assetIds[name] == nil then
+			local ok, id = pcall(function()
+				local a = ASSETS[name]
+				local path = DIR .. "/" .. a.file
+				rb.fs.write(path, M.b64decode(a.b64))
+				return getAsset(path)
+			end)
+			assetIds[name] = (ok and type(id) == "string" and id ~= "") and id or false
+		end
+		return assetIds[name] or nil
+	end
+	-- a round picture with a letter behind it, shown when the picture can't load
+	local function disc(parent, name, size, letter, props)
+		local d = new("Frame", { Size = UDim2.fromOffset(size, size), BackgroundColor3 = C.petal, BackgroundTransparency = 0.84 }, parent)
+		corner(d)
+		for k, v in pairs(props or {}) do d[k] = v end
+		local id = asset(name)
+		if id then
+			corner(new("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Image = id }, d))
+		else
+			text(d, letter, math.floor(size * 0.45), C.petal, F.display, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+		end
+		return d
+	end
+
+	---------------------------------------------------------------------------
+	-- frame: world tint, shade, shadows, the glass card, header, two columns
+	---------------------------------------------------------------------------
+	local stage, scale, card, inner, cols, leftCol, body, spacer, credit, rule, rightCol, showTabsHolder, showBody
+	local closeBtn, chip, chipTier, chipVersion, compactTabsHolder, head, cardPad
+	local compact = false
+	local rebuild -- current left-state builder, re-run when the layout mode changes
+	local showTab, compactTab = "plans", "link"
+	local country = nil
+	local renderShowcase, applyLayout, relayout
+
+	local function build()
+		gui = new("ScreenGui", { Name = rb.randomName(), ResetOnSpawn = false, IgnoreGuiInset = true,
+			DisplayOrder = 200, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+		if not (rb.gethui and pcall(function() gui.Parent = rb.gethui() end) and gui.Parent) then
+			if not (pcall(function() gui.Parent = S.CoreGui end) and gui.Parent) then
+				gui.Parent = LP:WaitForChild("PlayerGui")
+			end
+		end
+		-- Roblox can't blur behind a GUI: the world is blurred and warmed instead (removed in destroy()).
+		blur = new("BlurEffect", { Name = rb.randomName(), Size = 0 }, S.Lighting)
+		cc = new("ColorCorrectionEffect", { Name = rb.randomName() }, S.Lighting)
+
+		local shade = new("Frame", { Name = "Shade", Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.ground, BackgroundTransparency = 1, Active = true }, gui)
+		stage = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(WIDE_W, 200), BackgroundTransparency = 1 }, gui)
+		scale = new("UIScale", {}, stage)
+		for i = 1, 4 do -- soft shadow from stacked layers (GUI shadows can't blur)
+			local s = new("Frame", { BackgroundColor3 = C.black, BackgroundTransparency = 0.94,
+				Size = UDim2.new(1, i * 12, 1, i * 12), Position = UDim2.fromOffset(-i * 6, -i * 6 + 4 + (i - 1) * 8) }, stage)
+			corner(s, 22 + i * 2)
+		end
+		card = new("Frame", { Size = UDim2.fromOffset(WIDE_W, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = C.ground, BackgroundTransparency = 0.18 }, stage)
+		corner(card, 22)
+		local edge = stroke(card, C.edge, 0)
+		new("UIGradient", { Rotation = 90, Transparency = NS({ NK(0, 0.76), NK(0.12, 0.87), NK(1, 0.87) }) }, edge)
+		local function overlay(color, rotation, seq)
+			local f = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = color, BackgroundTransparency = 0, ZIndex = 1 }, card)
+			corner(f, 22)
+			new("UIGradient", { Rotation = rotation, Transparency = seq }, f)
+		end
+		overlay(C.warm, 90, NS({ NK(0, 0.915), NK(1, 0.97) })) -- glass fill
+		overlay(C.white, 35, NS({ NK(0, 0.88), NK(0.45, 1), NK(1, 1) })) -- light caught top-left
+		overlay(C.petal, 35, NS({ NK(0, 1), NK(0.6, 1), NK(1, 0.95) })) -- warmth bottom-right
+		overlay(C.petal, 90, NS({ NK(0, 1), NK(0.86, 1), NK(1, 0.86) })) -- refraction band along the bottom
+		local function line(color, y, t)
+			local f = new("Frame", { Position = UDim2.new(0, 22, y, y == 1 and -1 or 0), Size = UDim2.new(1, -44, 0, 1),
+				BackgroundColor3 = color, BackgroundTransparency = 0, ZIndex = 1 }, card)
+			new("UIGradient", { Transparency = NS({ NK(0, 1), NK(0.15, t), NK(0.85, t), NK(1, 1) }) }, f)
+		end
+		line(C.white, 0, 0.66) -- lit top rim
+		line(C.black, 1, 0.55) -- dark lower lip
+
+		inner = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, ZIndex = 2 }, card)
+		cardPad = padding(inner, 32)
+		list(inner, 8)
+
+		-- header: logo, wordmark, (phone: section tabs), chip, close
+		head = new("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, LayoutOrder = 1 }, inner)
+		disc(head, "logo", 36, "F", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5) })
+		text(head, "FalseHub", 20, C.ink, F.display, { Position = UDim2.fromOffset(48, 0), Size = UDim2.new(0, 120, 1, 0) })
+		compactTabsHolder = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(0, 44), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1, Visible = false }, head)
+		chip = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -48, 0.5, 0), Size = UDim2.fromOffset(0, 26),
+			AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = C.petal, BackgroundTransparency = 0.84, Visible = false }, head)
+		corner(chip)
+		padding(chip, 0, 12, 0, 12)
+		list(chip, 6, true)
+		chipTier = text(chip, "", 12, C.petal, F.medium, { Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
+		chipVersion = text(chip, "", 12, C.petal, F.mono, { Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+		closeBtn = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(40, 40),
+			Text = "", AutoButtonColor = false, BackgroundColor3 = C.edge, BackgroundTransparency = 0.94 }, head)
+		corner(closeBtn)
+		stroke(closeBtn)
+		for _, rot in ipairs({ 45, -45 }) do -- an X from two bars (no glyph icons)
+			new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(13, 1.5),
+				Rotation = rot, BackgroundColor3 = C.ink2 }, closeBtn)
+		end
+		closeBtn.MouseButton1Click:Connect(function() closeRequested = true end)
+		closeBtn.MouseEnter:Connect(function() closeBtn.BackgroundTransparency = 0.89 end)
+		closeBtn.MouseLeave:Connect(function() closeBtn.BackgroundTransparency = 0.94 end)
+
+		-- columns: the task on the left, the showcase on the right (one at a time on phones)
+		cols = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2 }, inner)
+		leftCol = new("Frame", { Size = UDim2.fromOffset(LEFT_W, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, cols)
+		list(leftCol)
+		body = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1 }, leftCol)
+		list(body)
+		spacer = new("Frame", { Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, LayoutOrder = 2 }, leftCol)
+		credit = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, LayoutOrder = 3 }, leftCol)
+		rule = new("Frame", { Position = UDim2.fromOffset(LEFT_W + COL_GAP, 8), Size = UDim2.fromOffset(1, 200), BackgroundColor3 = C.hair, BackgroundTransparency = 0.9 }, cols)
+		rightCol = new("Frame", { Position = UDim2.fromOffset(LEFT_W + 2 * COL_GAP + 1, 0), Size = UDim2.new(1, -(LEFT_W + 2 * COL_GAP + 1), 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, cols)
+		list(rightCol, 18)
+		showTabsHolder = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, LayoutOrder = 1 }, rightCol)
+		showBody = new("ScrollingFrame", { Size = UDim2.new(1, 0, 0, SHOW_H_WIDE), BackgroundTransparency = 1, LayoutOrder = 2,
+			CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+			ScrollBarThickness = 4, ScrollBarImageColor3 = C.edge, ScrollBarImageTransparency = 0.7, ElasticBehavior = Enum.ElasticBehavior.Never }, rightCol)
+		showBody:SetAttribute("noFade", true)
+
+		-- keep the left column at least as tall as the showcase, so the credit sits at the bottom
+		relayout = function()
+			if dead then return end
+			local s = math.max(scale.Scale, 0.01)
+			local bodyH = body.AbsoluteSize.Y / s
+			local rightH = compact and 0 or rightCol.AbsoluteSize.Y / s
+			spacer.Size = UDim2.new(1, 0, 0, math.max(compact and 16 or 22, rightH - bodyH - 44))
+			rule.Size = UDim2.fromOffset(1, math.max(0, math.max(rightH, bodyH + 66) - 16))
+		end
+		body:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
+		rightCol:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
+
+		local function fit()
+			if dead then return end
+			local vp = gui.AbsoluteSize
+			if vp.X <= 0 or vp.Y <= 0 then return end
+			-- phones in landscape: the wide layout would need UIScale < 0.85
+			local wantCompact = vp.Y < 600 or vp.X < WIDE_W * 0.85 + 32
+			if wantCompact ~= compact then
+				compact = wantCompact
+				applyLayout()
+			end
+			local w = compact and COMPACT_W or WIDE_W
+			local h = card.AbsoluteSize.Y / math.max(scale.Scale, 0.01)
+			if h > 0 then
+				stage.Size = UDim2.fromOffset(w, h)
+				scale.Scale = math.min(1, (vp.X - 32) / w, (vp.Y - 32) / h)
+			end
+		end
+		gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+		card:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+		task.defer(fit)
+
+		tpConn = LP.OnTeleport:Connect(function(state)
+			if state == Enum.TeleportState.Started then ui.destroy() end
+		end)
+
+		-- the player's country, for approximate local prices (Roblox asks the server; it can take a moment)
+		task.spawn(function()
+			local ok, c = pcall(function() return S.LocalizationService:GetCountryRegionForPlayerAsync(LP) end)
+			if ok and type(c) == "string" and not dead then
+				country = c
+				if showTab == "plans" and renderShowcase then renderShowcase() end
+			end
+		end)
+
+		-- arrival: the world blurs and warms, the panel condenses in (no slide)
+		local open = reduced and 0.15 or 0.5
+		tween(blur, open, { Size = 24 })
+		tween(cc, open, { TintColor = rgb(255, 236, 230), Saturation = -0.35, Brightness = -0.04 })
+		tween(shade, open, { BackgroundTransparency = 0.42 })
+	end
+
+	local okBuild, buildErr = pcall(build)
+	if not okBuild then
+		ui.destroy()
+		error(buildErr, 0)
+	end
+
+	---------------------------------------------------------------------------
+	-- shared pieces
+	---------------------------------------------------------------------------
+	local say = function() end -- where a copy fallback shows its text in the current state
+
+	local function button(parent, caption, primary, h)
+		h = h or 48
+		local holder = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, h) }, parent)
+		local shadow
+		if primary then
+			shadow = new("Frame", { BackgroundColor3 = C.petal, BackgroundTransparency = 0.82, Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -24, 1, 0) }, holder)
+			corner(shadow)
+		end
+		local b = new("TextButton", { AutoButtonColor = false, Size = UDim2.fromScale(1, 1), Text = caption, TextSize = h < 44 and 13 or 15,
+			FontFace = F.bold, BackgroundColor3 = primary and C.white or C.edge, BackgroundTransparency = primary and 0 or 0.94,
+			TextColor3 = primary and C.petalInk or C.ink }, holder)
+		corner(b)
+		local edge = stroke(b)
+		edge.Enabled = not primary
+		local grad = primary and new("UIGradient", { Rotation = 90, Color = ColorSequence.new(C.petalStrong, C.petal) }, b) or nil
+		local hi = new("Frame", { BackgroundColor3 = C.white, BackgroundTransparency = primary and 0.4 or 0.9, Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -32, 0, 1) }, b)
+		local press = new("UIScale", {}, b)
+		local enabled = true
+		b.MouseButton1Down:Connect(function() if enabled and not reduced then tween(press, 0.25, { Scale = 0.97 }) end end)
+		local function release() tween(press, 0.25, { Scale = 1 }) end
+		b.MouseButton1Up:Connect(release)
+		b.MouseLeave:Connect(function()
+			release()
+			if enabled then if primary then shadow.BackgroundTransparency = 0.82 else b.BackgroundTransparency = 0.94 end end
+		end)
+		b.MouseEnter:Connect(function()
+			if enabled then if primary then shadow.BackgroundTransparency = 0.75 else b.BackgroundTransparency = 0.89 end end
+		end)
+		local ctl = { holder = holder, button = b }
+		function ctl.set(caption2, active)
+			if caption2 then b.Text = caption2 end
+			if active == nil then return end
+			enabled = active
+			if primary then -- a disabled main action drops the petal entirely
+				grad.Enabled = active
+				b.BackgroundColor3 = active and C.white or C.edge
+				b.BackgroundTransparency = active and 0 or 0.94
+				b.TextColor3 = active and C.petalInk or C.ink3
+				edge.Enabled = not active
+				shadow.Visible = active
+				hi.BackgroundTransparency = active and 0.4 or 0.9
+			else
+				b.TextColor3 = active and C.ink or C.ink3
+			end
+		end
+		function ctl.click(fn) b.MouseButton1Click:Connect(function() if enabled and not dead then fn() end end) end
+		return ctl
+	end
+
+	local function copyTo(value, ctl, caption)
+		if rb.copy and pcall(rb.copy, value) then
+			ctl.set("Copied")
+			task.delay(2, function() if not dead and ctl.button.Parent then ctl.set(caption) end end)
+		else
+			say("Your executor can't copy. Here it is: " .. value)
+		end
+	end
+	local LINKS = {
+		dashboard = { "Copy dashboard link", function() return CONFIG.SITE .. "/dashboard" end },
+		website = { "Copy website link", function() return CONFIG.SITE end },
+		discord = { "Copy Discord invite", function() return CONFIG.DISCORD_INVITE end },
+	}
+
+	-- The Discord mark in the panel's colours; on hover it fills with Discord's own blurple and white.
+	local function discordButton(parent, label, value, props)
+		local b = new("TextButton", { Size = UDim2.fromOffset(44, 44), Text = "", AutoButtonColor = false,
+			BackgroundColor3 = C.edge, BackgroundTransparency = 0.94 }, parent)
+		for k, v in pairs(props or {}) do b[k] = v end
+		corner(b)
+		local edge = stroke(b)
+		local id = asset("discord")
+		local mark
+		if id then
+			mark = new("ImageLabel", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(22, 22),
+				BackgroundTransparency = 1, Image = id, ImageColor3 = C.ink2 }, b)
+		else
+			mark = text(b, "Discord", 9, C.ink2, F.bold, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+		end
+		local colorKey = mark:IsA("ImageLabel") and "ImageColor3" or "TextColor3"
+		local done = false
+		local function paint(bg, bgT, fg, edgeT)
+			tween(b, 0.2, { BackgroundColor3 = bg, BackgroundTransparency = bgT }, QUAD, OUT)
+			tween(edge, 0.2, { Transparency = edgeT }, QUAD, OUT)
+			tween(mark, 0.2, { [colorKey] = fg }, QUAD, OUT)
+		end
+		local function rest() if not done then paint(C.edge, 0.94, C.ink2, 0.87) end end
+		b.MouseEnter:Connect(function() if not done then paint(C.discord, 0, C.white, 1) end end)
+		b.MouseLeave:Connect(rest)
+		b.MouseButton1Click:Connect(function()
+			if dead then return end
+			if rb.copy and pcall(rb.copy, value) then
+				done = true
+				paint(C.ok, 0.86, C.ok, 0.65) -- copied
+				task.delay(2, function() done = false if not dead and b.Parent then rest() end end)
+			else
+				say("Your executor can't copy. " .. label .. ": " .. value)
+			end
+		end)
+		return b
+	end
+
+	local function chipLabel(parent, str, tone, props)
+		local c = new("Frame", { Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundColor3 = tone == "ok" and C.ok or tone == "accent" and C.petal or C.edge,
+			BackgroundTransparency = tone == "ok" and 0.88 or tone == "accent" and 0.84 or 0.9 }, parent)
+		corner(c)
+		padding(c, 0, 9, 0, 9)
+		text(c, str, 11, tone == "ok" and C.ok or tone == "accent" and C.petal or C.ink, F.medium, { Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X })
+		for k, v in pairs(props or {}) do c[k] = v end
+		return c
+	end
+
+	-- pill tab bar; tabs = { {id, label}, ... }
+	local function tabBar(parent, tabs, current, onPick)
+		local bar = new("Frame", { Size = UDim2.fromOffset(0, 44), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = C.black, BackgroundTransparency = 0.75 }, parent)
+		corner(bar)
+		stroke(bar)
+		padding(bar, 4)
+		list(bar, 4, true)
+		local btns = {}
+		local function paint(sel)
+			for id, b in pairs(btns) do
+				b.BackgroundTransparency = id == sel and 0.9 or 1
+				b.TextColor3 = id == sel and C.ink or C.ink3
+			end
+		end
+		for i, t in ipairs(tabs) do
+			local b = new("TextButton", { Size = UDim2.fromOffset(0, 36), AutomaticSize = Enum.AutomaticSize.X, Text = t[2], TextSize = 14,
+				FontFace = F.medium, AutoButtonColor = false, BackgroundColor3 = C.edge, BackgroundTransparency = 1, TextColor3 = C.ink3, LayoutOrder = i }, bar)
+			corner(b)
+			padding(b, 0, 18, 0, 18)
+			btns[t[1]] = b
+			b.MouseButton1Click:Connect(function()
+				if dead then return end
+				paint(t[1])
+				onPick(t[1])
+			end)
+		end
+		paint(current)
+		return bar, paint
+	end
+
+	---------------------------------------------------------------------------
+	-- left column pieces
+	---------------------------------------------------------------------------
+	local order = 0
+	local function nextOrder() order = order + 1 return order end
+	local function gap(h) return new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body) end
+	local function heading(str)
+		gap(compact and 10 or 18)
+		return text(body, str, compact and 24 or 30, C.ink, F.display, { Size = UDim2.new(1, 0, 0, compact and 28 or 34), LayoutOrder = nextOrder() })
+	end
+	local function para(str, color, f, size)
+		return text(body, str, size or 15, color or C.ink2, f or F.regular, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = nextOrder() })
+	end
+	-- primary on the left (fills), optional ghost on the right
+	local function actions(primaryCaption, ghostCaption)
+		gap(compact and 14 or 22)
+		local row = new("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body)
+		local ghostW = ghostCaption and 170 or 0
+		local p = primaryCaption and button(row, primaryCaption, true) or nil
+		local g = ghostCaption and button(row, ghostCaption, false) or nil
+		if p then p.holder.Size = UDim2.new(1, g and -(ghostW + 10) or 0, 0, 48) end
+		if g then
+			g.holder.AnchorPoint, g.holder.Position = Vector2.new(1, 0), UDim2.fromScale(1, 0)
+			g.holder.Size = p and UDim2.fromOffset(ghostW, 48) or UDim2.new(1, 0, 0, 48)
+		end
+		return p, g
+	end
+
+	local function buildCredit()
+		for _, c in ipairs(credit:GetChildren()) do c:Destroy() end
+		disc(credit, "avatar", 36, "F", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5) })
+		text(credit, "Made by " .. CONFIG.DEV_NAME, 13, C.ink, F.bold, { Position = UDim2.fromOffset(48, 4), Size = UDim2.new(1, -110, 0, 18) })
+		text(credit, compact and "More in the Developer tab above" or "More in the Developer tab", 13, C.ink3, F.regular,
+			{ Position = UDim2.fromOffset(48, 22), Size = UDim2.new(1, -110, 0, 18) })
+		discordButton(credit, "FalseHub Discord", CONFIG.DISCORD_INVITE, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5) })
+	end
+
+	-- switch the left column to a new state: clear, build, condense in
+	local function show(builder)
+		rebuild = function()
+			for _, c in ipairs(body:GetChildren()) do
+				if not c:IsA("UIListLayout") then c:Destroy() end
+			end
+			order = 0
+			say = function() end
+			builder()
+			fade(body, true, 0.42)
+		end
+		if compact and compactTab ~= "link" then -- the task always comes first on phones
+			compactTab = "link"
+			applyLayout()
+		else
+			rebuild()
+		end
+	end
+
+	local function setChip(channel, version)
+		if channel then chipTier.Text = channel == "paid" and "Paid" or "Free" end
+		if version then chipVersion.Text = "v" .. tostring(version) end
+		chip.Visible = chipTier.Text ~= "" and not compact
+	end
+
+	local function waitUntil(fn) -- polls a condition; ends early when the panel is gone or a newer run took over
+		while not dead and not fn() do
+			if hooks.cancelled() then return false end
+			task.wait(0.1)
+		end
+		return not dead
+	end
+
+	---------------------------------------------------------------------------
+	-- right column: plans and developer
+	---------------------------------------------------------------------------
+	local function sectionLabel(parent, str, order2)
+		return text(parent, str, 12, C.ink3, F.bold, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = order2 })
+	end
+
+	local function plansView(parent)
+		local o = 0
+		local function nx() o = o + 1 return o end
+		local grid = new("Frame", { Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nx() }, parent)
+		if compact then
+			new("UIGridLayout", { CellSize = UDim2.new(1 / 3, -8, 0, 112), CellPadding = UDim2.fromOffset(10, 10), SortOrder = Enum.SortOrder.LayoutOrder }, grid)
+		else
+			list(grid, 8)
+		end
+		for i, plan in ipairs(PLANS) do
+			local cardF = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = compact and Enum.AutomaticSize.None or Enum.AutomaticSize.Y,
+				BackgroundColor3 = plan.featured and C.petal or C.edge, BackgroundTransparency = plan.featured and 0.94 or 0.965, LayoutOrder = i }, grid)
+			corner(cardF, 14)
+			stroke(cardF, plan.featured and C.petal or C.edge, plan.featured and 0.55 or 0.87)
+			padding(cardF, 12, 14)
+			list(cardF, 4)
+			local top = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = 1 }, cardF)
+			local priceW = compact and 80 or 110
+			local nameRow = new("Frame", { Size = UDim2.new(1, -priceW, 1, 0), BackgroundTransparency = 1 }, top)
+			list(nameRow, 8, true)
+			text(nameRow, plan.name, 15, C.ink, F.bold, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
+			if plan.chip and not compact then chipLabel(nameRow, plan.chip, plan.tone, { LayoutOrder = 2 }) end
+			local price = plan.usd and M.usd(plan.usd) or plan.price
+			text(top, price, compact and 18 or 22, plan.usd and C.ink or C.ok, F.display, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0),
+				Size = UDim2.new(0, priceW, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+			if compact and plan.chip then chipLabel(cardF, plan.chip, plan.tone, { LayoutOrder = 2 }) end
+			text(cardF, M.planLine(plan, country, compact) or "", 12, C.ink3, F.regular, { Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 3 })
+		end
+		-- Keep the explanatory copy on its own full-width row. The old side-by-side
+		-- layout reserved 180 px for the button, but the text could still render beneath it.
+		local foot = new("Frame", { Size = UDim2.new(1, -8, 0, 78), BackgroundTransparency = 1, LayoutOrder = nx() }, parent)
+		local notes = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 }, foot)
+		list(notes, 2)
+		text(notes, "Plans are bought on the FalseHub website.", 13, C.ink3, F.regular, {
+			Size = UDim2.new(1, 0, 0, 18), TextWrapped = true, LayoutOrder = 1
+		})
+		if M.localPrice(1, country) then
+			text(notes, "Local prices are approximate (rates from " .. RATES_DATE .. ").", 11, C.ink3, F.regular, {
+				Size = UDim2.new(1, 0, 0, 16), TextWrapped = true, LayoutOrder = 2
+			})
+		end
+		local site = button(foot, LINKS.website[1], false, 40)
+		site.holder.AnchorPoint, site.holder.Position, site.holder.Size =
+			Vector2.new(1, 1), UDim2.new(1, 0, 1, 0), UDim2.fromOffset(170, 40)
+		site.click(function() copyTo(LINKS.website[2](), site, LINKS.website[1]) end)
+	end
+
+	local function developerView(parent)
+		local o = 0
+		local function nx() o = o + 1 return o end
+		local w = UDim2.new(1, -8, 0, 0)
+		local prof = new("Frame", { Size = UDim2.new(1, -8, 0, 92), BackgroundTransparency = 1, LayoutOrder = nx() }, parent)
+		local ava = disc(prof, "avatar", 84, "F", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 4, 0.5, 0) })
+		stroke(ava, C.petal, 0.45, 2)
+		text(prof, CONFIG.DEV_NAME, 28, C.ink, F.display, { Position = UDim2.fromOffset(106, 18), Size = UDim2.new(1, -106, 0, 32) })
+		text(prof, "Solo developer. Builds and runs FalseHub alone.", 14, C.ink2, F.regular, { Position = UDim2.fromOffset(106, 52), Size = UDim2.new(1, -106, 0, 20),
+			TextTruncate = Enum.TextTruncate.AtEnd })
+
+		local about = new("Frame", { Size = w, AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.black, BackgroundTransparency = 0.78, LayoutOrder = nx() }, parent)
+		corner(about, 14)
+		padding(about, 12, 14)
+		list(about, 10, true)
+		chipLabel(about, "Delayed update?", nil, { LayoutOrder = 1 })
+		text(about, "Trust in False.", 14, C.ink2, F.regular, { Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+
+		sectionLabel(parent, "EVERYTHING HERE IS MADE BY ONE PERSON", nx())
+		local made = new("Frame", { Size = w, AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nx() }, parent)
+		list(made)
+		for i, item in ipairs({ "The FalseHub script and its menu", "This loader", "The website and dashboard", "The licensing and delivery backend" }) do
+			local r = new("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, LayoutOrder = i }, made)
+			if i > 1 then new("Frame", { Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.hair, BackgroundTransparency = 0.9 }, r) end
+			corner(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(6, 6), BackgroundColor3 = C.petal }, r))
+			text(r, item, 14, C.ink, F.regular, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -16, 1, 0) })
+		end
+
+		sectionLabel(parent, "FIND ME", nx())
+		local function findRow(lead, title, sub)
+			local r = new("Frame", { Size = UDim2.new(1, -8, 0, 60), BackgroundColor3 = C.edge, BackgroundTransparency = 0.96, LayoutOrder = nx() }, parent)
+			corner(r)
+			stroke(r)
+			lead(r)
+			text(r, title, 14, C.ink, F.bold, { Position = UDim2.fromOffset(62, 11), Size = UDim2.new(1, -120, 0, 18) })
+			text(r, sub, 12, C.ink3, F.regular, { Position = UDim2.fromOffset(62, 30), Size = UDim2.new(1, -120, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+			return r
+		end
+		local server = findRow(function(r)
+			disc(r, "logo", 44, "F", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0) })
+		end, "FalseHub Discord", CONFIG.DISCORD_INVITE:gsub("^https://", "") .. " · tap the logo to copy the invite")
+		discordButton(server, "FalseHub Discord", CONFIG.DISCORD_INVITE, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0) })
+	end
+
+	renderShowcase = function()
+		if dead then return end
+		for _, c in ipairs(showBody:GetChildren()) do c:Destroy() end
+		list(showBody, 12)
+		padding(showBody, 0, 0, 4, 0)
+		if showTab == "dev" then developerView(showBody) else plansView(showBody) end
+		fade(showBody, true, 0.42)
+	end
+
+	applyLayout = function()
+		if dead then return end
+		local w = compact and COMPACT_W or WIDE_W
+		card.Size = UDim2.fromOffset(w, 0)
+		local p = compact and 20 or 32
+		cardPad.PaddingLeft, cardPad.PaddingRight, cardPad.PaddingTop, cardPad.PaddingBottom = UDim.new(0, p), UDim.new(0, p), UDim.new(0, p), UDim.new(0, p)
+		for _, c in ipairs(compactTabsHolder:GetChildren()) do c:Destroy() end
+		for _, c in ipairs(showTabsHolder:GetChildren()) do c:Destroy() end
+		if compact then
+			-- one column; the header tabs pick what it shows
+			compactTabsHolder.Visible = true
+			showTabsHolder.Visible = false
+			chip.Visible = false
+			tabBar(compactTabsHolder, { { "link", "Link" }, { "plans", "Plans" }, { "dev", "Developer" } }, compactTab, function(id)
+				compactTab = id
+				if id ~= "link" then showTab = id end
+				applyLayout()
+			end)
+			local onLink = compactTab == "link"
+			leftCol.Visible, rightCol.Visible, rule.Visible = onLink, not onLink, false
+			leftCol.Size = UDim2.new(1, 0, 0, 0)
+			rightCol.Position, rightCol.Size = UDim2.fromOffset(0, 0), UDim2.new(1, 0, 0, 0)
+			showBody.Size = UDim2.new(1, 0, 0, SHOW_H_COMPACT)
+		else
+			compactTabsHolder.Visible = false
+			showTabsHolder.Visible = true
+			leftCol.Visible, rightCol.Visible, rule.Visible = true, true, true
+			leftCol.Size = UDim2.fromOffset(LEFT_W, 0)
+			rightCol.Position, rightCol.Size = UDim2.fromOffset(LEFT_W + 2 * COL_GAP + 1, 0), UDim2.new(1, -(LEFT_W + 2 * COL_GAP + 1), 0, 0)
+			showBody.Size = UDim2.new(1, 0, 0, SHOW_H_WIDE)
+			tabBar(showTabsHolder, { { "plans", "Plans" }, { "dev", "Developer" } }, showTab, function(id)
+				showTab = id
+				renderShowcase()
+			end)
+			setChip(nil, nil)
+		end
+		buildCredit()
+		if leftCol.Visible and rebuild then rebuild() end
+		if rightCol.Visible then renderShowcase() end
+		task.defer(relayout)
+	end
+
+	applyLayout()
+	fade(card, true, 0.45)
+
+	---------------------------------------------------------------------------
+	-- loading screen: meter + five real stages
+	---------------------------------------------------------------------------
+	local meterFill, pulse, steps, stepIndex, meterValue = nil, nil, {}, 0, 0
+	local function setMeter(v, pulsing)
+		if not meterFill then return end
+		meterValue = math.max(meterValue, v) -- never moves backwards
+		tween(meterFill, 0.6, { Size = UDim2.fromScale(meterValue, 1) })
+		if pulse then pulse:Cancel() pulse = nil meterFill.BackgroundTransparency = 0 end
+		if pulsing and not reduced then
+			-- waiting on a download with no progress events: a pulse, not a growing bar
+			pulse = tween(meterFill, 1.2, { BackgroundTransparency = 0.35 }, SINE, INOUT, -1, true)
+		end
+	end
+
+	local function setStep(i)
+		stepIndex = i
+		for n, st in ipairs(steps) do
+			if st.halo then st.halo:Cancel() st.halo = nil st.ring.Visible = false end
+			local done, act = n < i, n == i
+			st.dot.BackgroundTransparency = (done or act) and 0 or 1
+			st.dot.BackgroundColor3 = done and C.ok or C.petal
+			st.dotEdge.Enabled = not (done or act)
+			st.label.TextColor3 = act and C.ink or done and C.ink2 or C.ink3
+			if act and not reduced then
+				st.ring.Visible = true
+				st.ring.Size, st.ring.BackgroundTransparency = UDim2.fromOffset(10, 10), 0.55
+				st.halo = tween(st.ring, 1.4, { Size = UDim2.fromOffset(24, 24), BackgroundTransparency = 1 }, QUINT, OUT, -1, false)
+			end
+		end
+	end
+
+	local loadingMeta = {} -- step metas survive a layout rebuild
+	local function loadingBody(title, lede, first)
+		heading(title)
+		if not compact then gap(8) para(lede) end
+		gap(compact and 14 or 22)
+		local track = new("Frame", { Size = UDim2.new(1, 0, 0, 4), BackgroundColor3 = C.edge, BackgroundTransparency = 0.92, LayoutOrder = nextOrder() }, body)
+		corner(track)
+		meterFill = new("Frame", { Size = UDim2.fromScale(meterValue, 1), BackgroundColor3 = C.petal }, track)
+		meterFill:SetAttribute("noFade", true)
+		corner(meterFill)
+		gap(12)
+		steps = {}
+		local names = { first, "Getting your build", "Downloading", "Checking the download", "Starting FalseHub" }
+		for n, name in ipairs(names) do
+			local r = new("Frame", { Size = UDim2.new(1, 0, 0, compact and 32 or 44), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body)
+			if n > 1 then new("Frame", { Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.hair, BackgroundTransparency = 0.9 }, r) end
+			local ring = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 5, 0.5, 0), Size = UDim2.fromOffset(10, 10),
+				BackgroundColor3 = C.petal, BackgroundTransparency = 1, Visible = false }, r)
+			ring:SetAttribute("noFade", true)
+			corner(ring)
+			local dot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 5, 0.5, 0), Size = UDim2.fromOffset(10, 10),
+				BackgroundColor3 = C.petal, BackgroundTransparency = 1 }, r)
+			corner(dot)
+			local dotEdge = new("UIStroke", { Color = C.ink3, Thickness = 1.5 }, dot)
+			local label = text(r, name, 15, C.ink3, F.medium, { Position = UDim2.fromOffset(22, 0), Size = UDim2.new(1, -120, 1, 0) })
+			local meta = text(r, loadingMeta[n] or "", 13, C.ink3, F.mono, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 100, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Right })
+			steps[n] = { dot = dot, dotEdge = dotEdge, ring = ring, label = label, meta = meta }
+		end
+		setStep(math.max(stepIndex, 1))
+	end
+	local function setMeta(n, v)
+		loadingMeta[n] = v
+		if steps[n] then steps[n].meta.Text = v end
+	end
+
+	function ui.checking()
+		closeBtn.Visible = true
+		show(function()
+			loadingBody("Starting FalseHub", "Checking for a session on this device.", "Checking your session")
+		end)
+		setStep(1)
+		setMeter(0.1, true)
+	end
+
+	function ui.loading(returning, channel)
+		closeBtn.Visible = false -- a delivery is never interrupted (its token is single-use)
+		setChip(channel, nil)
+		local title = returning and "Welcome back" or "Loading FalseHub"
+		local lede = returning and "Your session is still live on this device." or "Linked to this device. This takes a few seconds."
+		local first = returning and "Checking your session" or "Linking this device"
+		stepIndex = 2
+		loadingMeta = { returning and "live" or "linked" }
+		show(function() loadingBody(title, lede, first) end)
+		setMeter(0.25, false)
+	end
+
+	-- called from L.deliver(onStep): real stages only
+	function ui.progress(stage, version, size)
+		if dead or #steps < 5 then return end
+		if stage == "build" then
+			setStep(2)
+			setMeter(0.4, false)
+		elseif stage == "download" then
+			setMeta(2, "v" .. tostring(version))
+			setMeta(3, M.sizeLabel(size))
+			setChip(nil, version)
+			setStep(3)
+			setMeter(0.4, true)
+		elseif stage == "verify" then
+			setMeta(4, "SHA-256")
+			setStep(4)
+			setMeter(0.9, false)
+		end
+	end
+
+	-- last step, then the panel fogs out and the world comes back; Lighting is restored before the runtime runs
+	function ui.finish()
+		if dead then return end
+		if #steps >= 5 then setStep(5) setMeter(1, false) end
+		task.wait(reduced and 0.15 or 0.35)
+		if dead then return end
+		local t = reduced and 0.15 or 0.3
+		fade(stage, false, t)
+		-- fade() skips noFade parts, so the meter fill would stay solid until ui.destroy pops it
+		if meterFill then tween(meterFill, t, { BackgroundTransparency = 1 }, QUAD, IN) end
+		-- the active step's halo is noFade too: stop its loop where it is and fade it with the panel
+		for _, st in ipairs(steps) do
+			if st.halo then st.halo:Cancel() st.halo = nil tween(st.ring, t, { BackgroundTransparency = 1 }, QUAD, IN) end
+		end
+		tween(scale, t, { Scale = scale.Scale * (reduced and 1 or 0.985) }, QUAD, IN)
+		local shade = gui:FindFirstChild("Shade")
+		if shade then tween(shade, t + 0.2, { BackgroundTransparency = 1 }, QUAD, IN) end
+		tween(blur, t + 0.2, { Size = 0 }, QUAD, IN)
+		tween(cc, t + 0.2, { TintColor = C.white, Saturation = 0, Brightness = 0 }, QUAD, IN)
+		task.wait(t + 0.2)
+		ui.destroy()
+	end
+
+	---------------------------------------------------------------------------
+	-- game code entry
+	---------------------------------------------------------------------------
+	-- opts: lede (string|nil), err (code|nil), submit(code) -> ok, errCode. Returns true when linked.
+	function ui.askCode(opts)
+		closeBtn.Visible = true
+		chip.Visible = false
+		local result, busy, code, errText, errStrong, waitUntilT = nil, false, "", nil, true, 0
+		if opts.err then
+			local c = M.copyFor(opts.err)
+			errText = c[2] and (c[1] .. " " .. c[2]) or c[1]
+		end
+		local primary, ferr, counter, box
+		local slots, focusEdge, caret = {}, nil, nil
+
+		local function refreshPrimary()
+			if not primary then return end
+			if busy then primary.set("Linking…", false) return end
+			local left = math.ceil(waitUntilT - os.clock())
+			if left > 0 then
+				primary.set(string.format("Try again in 0:%02d", left), false)
+			else
+				primary.set("Link game", #code == 12)
+			end
+		end
+		local function setErr(msg, strong)
+			errText, errStrong = msg, strong ~= false
+			if not ferr then return end
+			ferr.Text = msg or ""
+			ferr.TextColor3 = errStrong and C.clay or C.ink2
+			ferr.Visible = msg ~= nil
+			if msg and not reduced then ferr.TextTransparency = 1 tween(ferr, 0.22, { TextTransparency = 0 }, QUAD, OUT) end
+		end
+
+		local function condense(s, delay)
+			s.core.TextTransparency, s.core.Position = 1, UDim2.fromOffset(0, 8)
+			s.g1.Position, s.g2.Position = UDim2.fromOffset(-3, 0), UDim2.fromOffset(3, 0)
+			s.g1.TextTransparency, s.g2.TextTransparency = reduced and 1 or 0.85, reduced and 1 or 0.85
+			task.delay(delay, function()
+				if dead or not s.core.Parent then return end
+				tween(s.core, 0.7, { TextTransparency = 0, Position = UDim2.fromOffset(0, 0) })
+				if not reduced then
+					tween(s.g1, 0.7, { TextTransparency = 1, Position = UDim2.fromOffset(0, 0) })
+					tween(s.g2, 0.7, { TextTransparency = 1, Position = UDim2.fromOffset(0, 0) })
+				end
+			end)
+		end
+		local function fog() -- the code fogs over in place (INVALID_CODE)
+			for i, s in ipairs(slots) do
+				if s.core.Text ~= "" then
+					task.delay((i - 1) * 0.02, function()
+						if dead or not s.core.Parent then return end
+						tween(s.core, 0.5, { TextTransparency = 0.7 }, QUAD, IN)
+						if not reduced then
+							tween(s.g1, 0.5, { TextTransparency = 0.85, Position = UDim2.fromOffset(-2, 0) }, QUAD, IN)
+							tween(s.g2, 0.5, { TextTransparency = 0.85, Position = UDim2.fromOffset(2, 0) }, QUAD, IN)
+						end
+					end)
+				end
+			end
+		end
+		local function render(prevLen, animate)
+			for i, s in ipairs(slots) do
+				local ch = code:sub(i, i)
+				s.ph.Visible = ch == ""
+				if ch == "" then
+					s.core.Text, s.g1.Text, s.g2.Text = "", "", ""
+				else
+					local changed = s.core.Text ~= ch
+					s.core.Text, s.g1.Text, s.g2.Text = ch, ch, ch
+					if animate and (i > prevLen or changed) then
+						condense(s, math.max(0, i - prevLen - 1) * 0.045)
+					else
+						s.core.TextTransparency, s.core.Position = 0, UDim2.fromOffset(0, 0)
+						s.g1.TextTransparency, s.g2.TextTransparency = 1, 1
+					end
+				end
+			end
+			if caret then
+				local at = slots[#code + 1]
+				caret.Visible = box and box:IsFocused() and at ~= nil or false
+				if at then caret.Parent = at.frame end
+			end
+			if counter then
+				counter.Text = #code .. "/12"
+				counter.TextColor3 = #code == 12 and C.petal or C.ink3
+			end
+			refreshPrimary()
+		end
+
+		local function submit()
+			if busy or result ~= nil or dead then return end
+			if os.clock() < waitUntilT then return end
+			if #code < 12 then
+				setErr("Codes are 12 letters and numbers, like ABCD-EFGH-JK12.")
+				return
+			end
+			busy = true
+			refreshPrimary()
+			box.TextEditable = false
+			local ok, err = opts.submit(code) -- bounded by the request timeout
+			busy = false
+			if dead or result ~= nil then return end -- closed meanwhile
+			box.TextEditable = true
+			if ok then
+				primary.set("Linked", false)
+				setErr("Linked. Loading FalseHub.", false)
+				ferr.TextColor3 = C.ok
+				focusEdge.Color = C.petal
+				tween(focusEdge, 0.14, { Transparency = 0 })
+				task.delay(0.14, function() if not dead then tween(focusEdge, 0.56, { Transparency = 1 }) end end)
+				task.wait(0.6)
+				result = true
+				return
+			end
+			if err == "INVALID_CODE" then fog() end
+			if err == "RATE_LIMITED" then
+				-- the backend sends no available_at for this, so wait a minute
+				waitUntilT = os.clock() + 60
+				task.spawn(function()
+					while not dead and result == nil and os.clock() < waitUntilT do
+						refreshPrimary()
+						task.wait(0.25)
+					end
+					refreshPrimary()
+				end)
+			end
+			local c = M.copyFor(err)
+			setErr(c[2] and (c[1] .. " " .. c[2]) or c[1])
+			refreshPrimary()
+		end
+
+		show(function()
+			slots, caret = {}, nil
+			heading("Link your game")
+			if not compact then
+				gap(8)
+				para(opts.lede or "Paste the game code from your FalseHub dashboard.")
+			end
+			gap(compact and 12 or 22)
+			local h, size = compact and 64 or 96, compact and 26 or 34
+			local cw, sw = compact and 19 or 25, compact and 13 or 18
+			local well = new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = C.black, BackgroundTransparency = 0.72, LayoutOrder = nextOrder() }, body)
+			corner(well, 14)
+			local top = new("Frame", { Size = UDim2.new(1, 0, 0, 14), BackgroundColor3 = C.black, BackgroundTransparency = 0 }, well) -- recessed: shade at the top
+			corner(top, 14)
+			new("UIGradient", { Rotation = 90, Transparency = NS({ NK(0, 0.55), NK(1, 1) }) }, top)
+			new("Frame", { Position = UDim2.new(0, 14, 1, -1), Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = C.white, BackgroundTransparency = 0.94 }, well)
+			focusEdge = new("UIStroke", { Color = C.petal, Thickness = 1, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, well)
+			local row = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(12 * cw + 2 * sw, h), BackgroundTransparency = 1 }, well)
+			list(row, 0, true)
+			for i = 1, 14 do
+				if i == 5 or i == 10 then
+					text(row, "-", size, C.ink3, F.mono, { Size = UDim2.fromOffset(sw, h), TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = i })
+				else
+					local f = new("Frame", { Size = UDim2.fromOffset(cw, h), BackgroundTransparency = 1, LayoutOrder = i }, row)
+					local function glyph(tr) return text(f, "", size, C.ink, F.mono, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = tr }) end
+					local s = { frame = f }
+					s.ph = text(f, "X", size, C.ink, F.mono, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 0.58 })
+					s.g1, s.g2, s.core = glyph(1), glyph(1), glyph(0)
+					table.insert(slots, s)
+				end
+			end
+			caret = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 1, 0.5, 0), Size = UDim2.fromOffset(2, size - 2),
+				BackgroundColor3 = C.petal, Visible = false, ZIndex = 3 }, slots[1].frame)
+			caret:SetAttribute("noFade", true)
+			corner(caret, 1)
+			if not reduced then tween(caret, 0.53, { BackgroundTransparency = 1 }, Enum.EasingStyle.Linear, INOUT, -1, true) end
+			-- the real input: a transparent TextBox over the well (tapping it raises the phone keyboard)
+			box = new("TextBox", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", TextTransparency = 1,
+				TextColor3 = C.black, PlaceholderText = "", ClearTextOnFocus = false, TextSize = 16, ZIndex = 4 }, well)
+			local formatting = false
+			local function formatted() return (table.concat({ code:sub(1, 4), code:sub(5, 8), code:sub(9, 12) }, "-"):gsub("%-+$", "")) end
+			box:GetPropertyChangedSignal("Text"):Connect(function()
+				if formatting or dead then return end
+				local prev = #code
+				local newCode, sawU = M.typed(box.Text)
+				code = newCode
+				local f = formatted()
+				formatting = true
+				box.Text = f
+				box.CursorPosition = #f + 1
+				formatting = false
+				if sawU then
+					setErr("Codes don't use the letter U.")
+				elseif errText then
+					setErr(nil) -- the player acted on the last message
+				end
+				render(prev, true)
+			end)
+			box.Focused:Connect(function()
+				focusEdge.Color = C.petal
+				tween(focusEdge, 0.2, { Transparency = 0.35 })
+				render(#code, false)
+				if S.UserInputService.TouchEnabled then -- keep the well above the on-screen keyboard
+					tween(stage, 0.3, { Position = UDim2.fromScale(0.5, compact and 0.36 or 0.4) })
+				end
+			end)
+			box.FocusLost:Connect(function(enter)
+				tween(focusEdge, 0.2, { Transparency = 1 })
+				render(#code, false)
+				tween(stage, 0.3, { Position = UDim2.fromScale(0.5, 0.5) })
+				if enter then task.spawn(submit) end
+			end)
+
+			gap(compact and 8 or 10)
+			local meta = new("Frame", { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body)
+			if not compact then text(meta, "Codes last 5 minutes and work once.", 13, C.ink3, F.regular, { Size = UDim2.new(1, -60, 1, 0) }) end
+			counter = text(meta, "0/12", 13, C.ink3, F.mono, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0),
+				Size = UDim2.new(0, 60, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+			ferr = para("", C.clay, F.medium, 14)
+			padding(ferr, 10, 0, 0, 0)
+			ferr.Visible = false
+			local ghost
+			primary, ghost = actions("Link game", LINKS.dashboard[1])
+			primary.click(function() task.spawn(submit) end)
+			ghost.click(function() copyTo(LINKS.dashboard[2](), ghost, LINKS.dashboard[1]) end)
+			say = function(msg) setErr(msg, false) end
+			if errText then setErr(errText, errStrong) end
+			-- typed code survives a layout rebuild
+			if code ~= "" then
+				formatting = true
+				box.Text = formatted()
+				formatting = false
+			end
+			render(#code, false)
+		end)
+
+		closeRequested = false
+		waitUntil(function() return result ~= nil or closeRequested end)
+		if result == nil then result = false end -- closed, cancelled by a newer run, or torn down
+		return result
+	end
+
+	---------------------------------------------------------------------------
+	-- blocked: the problem stays on screen until the player acts. Returns "retry" | "close".
+	---------------------------------------------------------------------------
+	function ui.blocked(code)
+		closeBtn.Visible = true
+		local c = M.copyFor(code)
+		local choice, waitUntilT = nil, (c[3] == "wait") and os.clock() + 60 or 0
+		show(function()
+			heading("FalseHub couldn't start")
+			gap(18)
+			local n = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.clay,
+				BackgroundTransparency = 0.92, LayoutOrder = nextOrder() }, body)
+			corner(n, 14)
+			stroke(n, C.clay, 0.65)
+			padding(n, 14, 16)
+			local d = new("Frame", { Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.clay }, n)
+			corner(d)
+			local col = new("Frame", { Position = UDim2.fromOffset(20, 0), Size = UDim2.new(1, -20, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, n)
+			list(col, 4)
+			text(col, c[1], 15, C.ink, F.medium, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+				TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 1 })
+			local clears = text(col, c[2] or "", 14, C.ink2, F.regular, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+				TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2, Visible = c[2] ~= nil })
+			say = function(msg) clears.Text = msg clears.Visible = true end
+
+			local act = c[3]
+			local p, g
+			if act == "retry" or act == "wait" then
+				p, g = actions("Try again", "Close")
+				p.click(function() choice = "retry" end)
+			elseif LINKS[act] then
+				p, g = actions(LINKS[act][1], "Close")
+				p.click(function() copyTo(LINKS[act][2](), p, LINKS[act][1]) end)
+			else
+				p = actions("Close", nil)
+				p.click(function() choice = "close" end)
+			end
+			if g then g.click(function() choice = "close" end) end
+			if act == "wait" then
+				task.spawn(function()
+					while not dead and choice == nil and os.clock() < waitUntilT do
+						p.set(string.format("Try again in 0:%02d", math.ceil(waitUntilT - os.clock())), false)
+						task.wait(0.25)
+					end
+					if not dead then p.set("Try again", true) end
+				end)
+			end
+		end)
+		closeRequested = false
+		waitUntil(function() return choice ~= nil or closeRequested end)
+		return choice or "close"
+	end
+
+	return ui
+end
+
+---------------------------------------------------------------------------
+-- executor environment
+---------------------------------------------------------------------------
+local function robloxEnv()
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	local S = setmetatable({}, { __index = function(t, k) local s = game:GetService(k) rawset(t, k, s) return s end })
+	local LP = S.Players.LocalPlayer
+	while not LP do task.wait(0.1) LP = S.Players.LocalPlayer end
+	local G = (type(getgenv) == "function" and getgenv()) or _G
+	local HttpService = S.HttpService
+
+	-- Executor differences live here only. caps records where each capability came from (for diagnose).
+	local caps = {}
+	local rawReq = nil
+	for _, c in ipairs({
+		{ "request", function() return request end },
+		{ "http_request", function() return http_request end },
+		{ "syn.request", function() return syn.request end },
+		{ "http.request", function() return http.request end },
+		{ "fluxus.request", function() return fluxus.request end },
+	}) do
+		local ok, f = pcall(c[2])
+		if ok and type(f) == "function" then rawReq, caps.request = f, c[1] break end
+	end
+	-- Normalise the response: executors differ in field names and in the type of the status code.
+	local req = rawReq and function(o)
+		local r = rawReq(o)
+		if type(r) ~= "table" then return r end
+		local body = r.Body
+		if body == nil then body = r.body end
+		return { StatusCode = tonumber(r.StatusCode or r.Status or r.status_code or r.statusCode), Body = body }
+	end
+
+	local fs = nil
+	if type(readfile) == "function" and type(writefile) == "function" then
+		fs = {
+			read = function(p)
+				if type(isfile) == "function" and not isfile(p) then return nil end
+				return readfile(p)
+			end,
+			write = function(p, s)
+				if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(DIR) then makefolder(DIR) end
+				writefile(p, s)
+			end,
+		}
+	end
+
+	local device = nil
+	for _, c in ipairs({
+		{ "gethwid", function() return type(gethwid) == "function" and gethwid() or nil end },
+		{ "GetClientId", function() return S.RbxAnalyticsService:GetClientId() end },
+	}) do
+		local ok, id = pcall(c[2])
+		if ok and type(id) == "string" and #id >= 8 then device, caps.device = id:sub(1, 256), c[1] break end
+	end
+	caps.fs = fs ~= nil
+
+	-- Display-only info for the staff panel; every probe is optional and never blocks the loader.
+	local rawClient = {}
+	pcall(function()
+		local name, version
+		if type(identifyexecutor) == "function" then name, version = identifyexecutor()
+		elseif type(getexecutorname) == "function" then name = getexecutorname() end
+		rawClient.executor, rawClient.executor_version = name, version
+	end)
+	pcall(function() rawClient.os = S.UserInputService:GetPlatform().Name end)
+	pcall(function()
+		local uis = S.UserInputService
+		if S.GuiService:IsTenFootInterface() then rawClient.device_type = "console"
+		elseif uis.TouchEnabled and not uis.KeyboardEnabled then rawClient.device_type = "mobile"
+		else rawClient.device_type = "desktop" end
+	end)
+
+	local hashFn = nil
+	if type(crypt) == "table" and type(crypt.hash) == "function" then
+		hashFn = function(s) return crypt.hash(s, "sha256") end
+	end
+
+	local env = {
+		G = G, S = S,
+		request = req, fs = fs, deviceId = device, owner = tostring(LP.UserId), client = M.clientInfo(rawClient),
+		json = {
+			encode = function(v) return HttpService:JSONEncode(v) end,
+			decode = function(s) return HttpService:JSONDecode(s) end,
+		},
+		now = os.time, clock = os.clock, wait = task.wait, spawn = task.spawn,
+		compile = loadstring,
+		log = function(msg) warn("[FalseHub] " .. msg) end,
+		gethui = type(gethui) == "function" and gethui or nil,
+		copy = (type(setclipboard) == "function" and setclipboard) or (type(toclipboard) == "function" and toclipboard) or nil,
+		randomName = function() return (HttpService:GenerateGUID(false):gsub("-", ""):sub(1, 12)) end,
+		nonce = function() return HttpService:GenerateGUID(false) end,
+		caps = caps,
+	}
+	env.sha256, caps.sha256 = M.pickHash(hashFn, function() task.wait() end)
+	caps.gethui, caps.clipboard, caps.loadstring = env.gethui ~= nil, env.copy ~= nil, type(loadstring) == "function"
+	return env
+end
+
+local function notify(env, text)
+	env.log(text)
+	pcall(function()
+		env.S.StarterGui:SetCore("SendNotification", { Title = "FalseHub", Text = text, Duration = 10 })
+	end)
+end
+
+---------------------------------------------------------------------------
+-- main
+---------------------------------------------------------------------------
+local REPLACE_TITLE = "FalseHub is already running!"
+local REPLACE_TEXT = "Multiple instances are not allowed. All existing FalseHub instances will be closed, and only this new instance will be allowed to run."
+
+local function main()
+	-- Single instance: the NEWEST execution wins (manual, executor autoexec, queue_on_teleport). The generation is
+	-- claimed before the first yield (robloxEnv waits for the game), so two runs can never both be newest; an
+	-- older run stops at its next checkpoint and never starts a runtime. Every run still authenticates itself.
+	local G0 = (type(getgenv) == "function" and getgenv()) or _G
+	local myGen = (tonumber(G0.__FALSEHUB_LOADER_GEN) or 0) + 1
+	G0.__FALSEHUB_LOADER_GEN = myGen
+	local function superseded() return G0.__FALSEHUB_LOADER_GEN ~= myGen end
+	local env = robloxEnv()
+	local G = env.G
+	local streamer = false
+	pcall(function() streamer = M.streamerOn(G, env.fs and env.fs.read("FalseHub/streamer.txt")) end)
+	-- A problem that stops the loader before it starts: the panel shows it until the player closes it.
+	local function blockedOnly(code)
+		local ok, ui = pcall(Panel, env, nil)
+		if not ok then return notify(env, M.copyFor(code)[1]) end
+		pcall(ui.blocked, code)
+		ui.destroy()
+	end
+	if not env.request then return blockedOnly("NO_HTTP") end
+	if not env.deviceId then return blockedOnly("NO_DEVICE") end
+
+	if superseded() then return end
+	local prev = G.__FALSEHUB_LOADER
+	-- Another FalseHub here (an older loader run still loading, or a runtime running or booting)? This run replaces
+	-- it. The runtime itself is replaced by the new runtime (main.lua unloads it cleanly), only after this run has
+	-- authenticated and verified its download: if that fails, the running FalseHub keeps running.
+	local replacing = (type(prev) == "table" and prev.loading == true) or M.runtimeState(G, os.time()) ~= "none"
+	-- The older loader run: its key panel is closed and its GUI removed now (its own code is wrapped in pcall and
+	-- treats a destroyed panel as closed); it stops at its next checkpoint.
+	if type(prev) == "table" and type(prev.cancel) == "function" then pcall(prev.cancel) end
+	if type(prev) == "table" and type(prev.destroyUi) == "function" then pcall(prev.destroyUi) end
+	local L = M.create(env)
+	-- true (and this run retired) once a newer execution took over
+	local function stop()
+		if not superseded() then return false end
+		L.retire()
+		return true
+	end
+	-- Only this goes into getgenv (shared with the runtime): no token in plain sight.
+	-- handover hands the session to a re-execute in this VM so two keepers never renew one token.
+	local shared = { loading = true }
+	shared.handover = function() L.handover() end
+	shared.status = function() return L.handle(nil).status() end
+	local cancelled = false
+	shared.cancel = function() cancelled = true end -- only closes an open panel; never interrupts a download
+	G.__FALSEHUB_LOADER = shared
+
+	local ui
+	local ok, err = pcall(function()
+		local function make() return Panel(env, { cancelled = function() return cancelled end }) end
+		ui = streamer and M.lazyPanel(make) or make()
+		shared.destroyUi = ui.destroy
+		ui.checking()
+
+		local v = L.call("GET", "/api/version")
+		if stop() then return end
+		if v.kind == "ok" and type(v.data.loader) == "table" and M.olderThan(CONFIG.VERSION, v.data.loader.min_version) then
+			ui.blocked("OUTDATED")
+			return
+		end
+
+		if type(prev) == "table" and type(prev.handover) == "function" then pcall(prev.handover) end
+		local state = L.resume()
+		-- D10: a linked device opens a new session without a game code (rejoin, lost renewal, expiry).
+		if state ~= "ok" then
+			local restored = L.restore()
+			if restored == "ok" then
+				state = "ok"
+			elseif restored ~= "none" and restored ~= "forgotten" and (state == "none" or state == "ended") then
+				state = restored == "unreachable" and "unreachable" or restored -- NO_ENTITLEMENT etc.: the panel explains
+			end
+		end
+		-- Keyless beta: decided by the server (/api/version), never by this file or the client clock.
+		if state ~= "ok" and v.kind == "ok" and type(v.data.beta) == "table" and v.data.beta.keyless == true then
+			if L.betaLink() == "ok" then state = "ok" end
+		end
+		if stop() or ui.dead() or ui.closeRequested() or cancelled then return end
+
+		if state ~= "ok" then
+			ui.blocked(state == "none" and "NO_ENTITLEMENT" or state)
+			return
+		end
+
+		for _ = 1, 2 do
+			local returning = true
+			while true do
+				ui.loading(returning, L.S and L.S.channel)
+				local chunk, versionOrErr = L.deliver(ui.progress)
+				if stop() then return end
+				if chunk then
+					if CONFIG.LOADER_URL then G.FALSEHUB_LOADER_URL = CONFIG.LOADER_URL end
+					-- D2 revised 2026-11-29: on session_lost the runtime closes itself and tells the player (handle.on)
+					L.startKeeper()
+					local handle = L.handle(versionOrErr)
+					ui.finish() -- the panel and both Lighting effects are gone before the runtime starts
+					-- No yield from here until the runtime claims its generation, so a newer run either stopped
+					-- this one already or sees it as "loading"/"booting", never a gap.
+					if stop() then return end
+					if replacing or M.runtimeState(G, os.time()) ~= "none" then
+						env.log(REPLACE_TITLE .. " " .. REPLACE_TEXT)
+						if not streamer then pcall(function()
+							env.S.StarterGui:SetCore("SendNotification", { Title = REPLACE_TITLE, Text = REPLACE_TEXT, Duration = 8 })
+						end) end
+					end
+					shared.loading = false
+					local okRun, runErr = xpcall(chunk, debug.traceback, handle)
+					if not okRun then env.log("runtime error: " .. tostring(runErr)) end
+					return
+				end
+				if versionOrErr == "SESSION_INVALID" then break end
+				if ui.blocked(versionOrErr) ~= "retry" then return end
+			end
+			state = "ended"
+		end
+		ui.blocked("SESSION_INVALID")
+	end)
+	shared.loading = false
+	if not ok then
+		env.log(tostring(err))
+		if ui and not ui.dead() then
+			pcall(ui.blocked, "FAILED")
+		elseif not ui then
+			notify(env, "FalseHub failed to start.")
+		end
+	end
+	if ui then ui.destroy() end -- every exit path, including errors halfway through
+end
+
+---------------------------------------------------------------------------
+-- diagnose: loadstring(readfile("falsehub.lua"))({ diagnose = true })
+-- Reports executor capabilities. Never prints the device id, tokens or file contents. No login.
+---------------------------------------------------------------------------
+local function diagnose()
+	local env = robloxEnv()
+	local c, lines = env.caps, {}
+	local function add(name, ok, detail) table.insert(lines, (ok and "ok   " or "FAIL ") .. name .. (detail and (": " .. detail) or "")) end
+	add("request()", c.request ~= nil, c.request)
+	if env.request then
+		local L = M.create(env)
+		local t = env.clock()
+		local raw, err = L.send("GET", "/api/version", nil, nil)
+		local p = err and { kind = err } or L.parse(raw)
+		add("HTTP status code", type(raw) == "table" and type(raw.StatusCode) == "number", raw and tostring(raw.StatusCode))
+		add("HTTP JSON body", p.kind == "ok", string.format("%s, %.1fs", p.kind, env.clock() - t))
+		local bad = L.call("POST", "/api/session/validate", { device_id = "diagnose-0000" }, string.rep("0", 64))
+		add("error body on 4xx", bad.kind == "error", bad.code or bad.kind)
+	end
+	add("device id", env.deviceId ~= nil, c.device and (c.device .. ", " .. #env.deviceId .. " chars") or "none")
+	local fsOk = false
+	if env.fs then
+		local probe = "probe-" .. env.nonce()
+		fsOk = pcall(env.fs.write, DIR .. "/probe.txt", probe) and env.fs.read(DIR .. "/probe.txt") == probe
+	end
+	add("file read/write", fsOk, if fsOk then nil else "session will not survive a rejoin")
+	local big = string.rep("FalseHub", 50000)
+	local t = env.clock()
+	local hashOk = env.sha256(big) == M.sha256(big)
+	add("sha256", hashOk, string.format("%s, 400 KB in %.2fs", c.sha256, env.clock() - t))
+	add("loadstring", c.loadstring)
+	add("gethui", c.gethui, if c.gethui then nil else "panel falls back to CoreGui/PlayerGui")
+	add("clipboard", c.clipboard, if c.clipboard then nil else "copy buttons show the text instead")
+	local report = "FalseHub loader " .. CONFIG.VERSION .. " diagnose\n" .. table.concat(lines, "\n")
+	print(report)
+	pcall(function() if env.fs then env.fs.write(DIR .. "/diagnose.txt", report) end end) -- for executors without a console
+	local failed = report:find("FAIL ") ~= nil
+	notify(env, failed and "Diagnose found problems. Report saved to FalseHubLoader/diagnose.txt." or "Diagnose passed. Report saved to FalseHubLoader/diagnose.txt.")
+end
+
+local args = ...
+if type(args) == "table" and args.test then return M end
+if type(args) == "table" and args.diagnose then return diagnose() end
+main()
